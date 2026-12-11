@@ -61,14 +61,16 @@ jobs:
             || { echo "ERROR: arm64ec-w64-mingw32-clang missing"; exit 1; }
           echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust toolchain with Windows targets
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust nightly with Windows targets + rust-src
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: >-
             aarch64-pc-windows-msvc,
             aarch64-pc-windows-gnullvm,
+            arm64ec-pc-windows-msvc,
             i686-pc-windows-msvc,
             i686-pc-windows-gnullvm
+          components: rust-src
 
       - name: Build Windows / Wine translator DLLs
         run: |
