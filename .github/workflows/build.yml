@@ -1,9 +1,12 @@
-name: Build cross86 for Android APK & Wine
+name: Build cross86 for Android APK & Wine and release 
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   build-static-linux-loader:
@@ -33,6 +36,7 @@ jobs:
         with:
           name: cross86-android-static-loader
           path: dist/jniLibs/arm64-v8a/libcross86.so
+          if-no-files-found: error
 
   build-windows-wine-dlls:
     name: Build Windows / Wine ARM64EC & WOW64 DLLs
@@ -76,6 +80,8 @@ jobs:
         run: |
           export LLVM_MINGW_ROOT="$HOME/llvm-mingw"
           export PROFILE=release
+          export RUSTC_BOOTSTRAP=1
+          export CARGO_TARGET_ARM64EC_PC_WINDOWS_MSVC_LINKER="$HOME/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
           bash scripts/package-winemu-tzst.sh
 
       - name: Upload Wine/Winlator DLLs Artifact
@@ -86,3 +92,51 @@ jobs:
             target/**/*.dll
             *.tzst
           if-no-files-found: warn
+
+  create-release:
+    name: Create Release (date-time tag)
+    runs-on: ubuntu-latest
+    needs: [build-static-linux-loader, build-windows-wine-dlls]
+    if: >-
+      always() && (needs.build-static-linux-loader.result == 'success' || needs.build-windows-wine-dlls.result == 'success')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release-assets
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Generate tag with date and time (UTC)
+        id: tag
+        run: |
+          TAG="v$(date -u +%Y.%m.%d-%H%M%S)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: List release assets
+        run: |
+          echo "Artifacts to publish:"
+          find ./release-assets -type f -exec ls -lh {} \; 2>/dev/null || echo "(no artifacts found)"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Release ${{ steps.tag.outputs.tag }}
+          body: |
+            ## cross86 automated build
+
+            - **Tag**: `${{ steps.tag.outputs.tag }}`
+            - **Commit**: [`${{ github.sha }}`](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
+            - **Ref**: `${{ github.ref_name }}`
+            - **Trigger**: `${{ github.event_name }}`
+
+            ### Artifacts
+            - `libcross86.so` — Static ARM64 Linux loader (Android APK `jniLibs/arm64-v8a`)
+            - `*.dll` / `*.tzst` — Windows / Wine ARM64EC & WOW64 translator DLLs
+          files: ./release-assets/**/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          draft: false
+          prerelease: false
