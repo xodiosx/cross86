@@ -57,6 +57,15 @@ const PASS_TABLE: [u8; crate::Opcode::COUNT] = {
 };
 
 pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_fault_flags: bool) {
+    optimize_pooled_with_apflg(superblock, pool, precise_fault_flags, false);
+}
+
+pub fn optimize_pooled_with_apflg(
+    superblock: &mut SuperBlock,
+    pool: &BufferPool,
+    precise_fault_flags: bool,
+    hardware_apflg: bool,
+) {
     debug_assert!(crate::verify(superblock).is_ok());
     let forward = has_only_forward_edges(superblock);
     if superblock.has_hint(hints::ALIGNMENT_CHECK) {
@@ -68,7 +77,13 @@ pub fn optimize_pooled(superblock: &mut SuperBlock, pool: &BufferPool, precise_f
     if superblock.has_hint(hints::YMM_HIGH) {
         vector_zero::forward(superblock, pool);
     }
-    dead_flags::eliminate(superblock, pool, forward, precise_fault_flags);
+    dead_flags::eliminate_with_apflg(
+        superblock,
+        pool,
+        forward,
+        precise_fault_flags,
+        hardware_apflg,
+    );
     if superblock.has_hint(hints::BRANCH_EXIT) {
         dead_state::eliminate(superblock, pool, forward);
     }

@@ -107,6 +107,14 @@ define_env_schema! {
         overrides.patch.guest_features = Some(CpuidFeatureOverrides::parse(value.as_bytes())?);
         Ok(())
     },
+    "CROSS86_SYNC_SPLIT_LOCKS" => |overrides, value| {
+        overrides.patch.translation.sync_split_locks = Some(parse_bool(value)?);
+        Ok(())
+    },
+    "CROSS86_SIMD_DENORMAL_EXCEPTIONS" => |overrides, value| {
+        overrides.patch.translation.simd_denormal_exceptions = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_STRICT_SIMD_ALIGNMENT" => |overrides, value| {
         overrides.patch.translation.strict_simd_alignment = Some(parse_bool(value)?);
         Ok(())
@@ -140,8 +148,16 @@ define_env_schema! {
         )?);
         Ok(())
     },
+    "CROSS86_ADAPTIVE_TSO" => |overrides, value| {
+        overrides.patch.translation.adaptive_tso = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_USE_HARDWARE_TSO" => |overrides, value| {
         overrides.patch.translation.use_hardware_tso = Some(parse_bool(value)?);
+        Ok(())
+    },
+    "CROSS86_USE_HARDWARE_APFLG" => |overrides, value| {
+        overrides.patch.translation.use_hardware_apflg = Some(parse_bool(value)?);
         Ok(())
     },
     "CROSS86_VECTOR_TSO_MODE" => |overrides, value| {
@@ -279,12 +295,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_memory_order_and_compatibility_presets_disable_adaptive_tso() {
+        let mut config = crate::ProcessConfig::default();
+        assert!(config.translation.adaptive_tso);
+        for (key, value) in [
+            ("CROSS86_TSO_MODE", "AcqRel"),
+            ("CROSS86_VECTOR_TSO_MODE", "MatchTso"),
+            ("CROSS86_PRESET", "compat"),
+            ("CROSS86_PRESET", "strict"),
+            ("CROSS86_ADAPTIVE_TSO", "0"),
+        ] {
+            ConfigPreset::Default.apply(&mut config.translation);
+            let overrides = parse_env_pairs([(key.as_bytes(), value.as_bytes())])
+                .unwrap_or_else(|err| panic!("parse {key}: {err:?}"));
+            overrides.patch.apply(&mut config);
+            assert!(!config.translation.adaptive_tso, "{key}={value}");
+        }
+        ConfigPreset::Performance.apply(&mut config.translation);
+        assert!(config.translation.adaptive_tso);
+    }
+
+    #[test]
+    fn performance_preset_can_restore_split_lock_exclusion_independently() {
+        let mut options = backend_aarch64::TranslationOptions::default();
+        assert!(options.sync_split_locks);
+        ConfigPreset::Performance.apply(&mut options);
+        assert!(!options.sync_split_locks);
+        assert!(!options.simd_denormal_exceptions);
+        let parsed = parse_env_pairs([(b"CROSS86_SYNC_SPLIT_LOCKS".as_slice(), b"1".as_slice())])
+            .unwrap_or_else(|err| panic!("split lock setting: {err:?}"));
+        assert_eq!(parsed.patch.translation.sync_split_locks, Some(true));
+        ConfigPreset::Compat.apply(&mut options);
+        assert!(options.sync_split_locks && options.simd_denormal_exceptions);
+    }
+
+    #[test]
     fn parses_all_key_env_overrides_and_reports_variable_name_on_error() {
         let parsed = match parse_env_pairs([
             (b"CROSS86_PRESET".as_slice(), b"compat".as_slice()),
             (b"CROSS86_TSO_MODE".as_slice(), b"relaxed".as_slice()),
             (b"CROSS86_X87_EXCEPTIONS".as_slice(), b"status".as_slice()),
             (b"CROSS86_TELEMETRY".as_slice(), b"0".as_slice()),
+            (
+                b"CROSS86_SIMD_DENORMAL_EXCEPTIONS".as_slice(),
+                b"1".as_slice(),
+            ),
             (
                 b"CROSS86_GUEST_FEATURES".as_slice(),
                 b"-AVX,-FMA3".as_slice(),
@@ -303,6 +358,10 @@ mod tests {
             Some(X87ExceptionMode::StatusOnly)
         );
         assert_eq!(parsed.patch.diagnostics.telemetry, Some(false));
+        assert_eq!(
+            parsed.patch.translation.simd_denormal_exceptions,
+            Some(true)
+        );
         assert_eq!(
             parsed.patch.guest_features,
             CpuidFeatureOverrides::parse(b"-AVX,-FMA3").ok()

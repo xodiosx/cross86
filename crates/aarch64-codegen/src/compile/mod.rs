@@ -324,6 +324,43 @@ impl RandomFallbackBinding {
     }
 }
 
+/// Convert FPSR to the six x86 exception bits, consuming the input register.
+/// IOC stays at bit 0, IDC moves from bit 7 to bit 1, and DZC through IXC
+/// move up one bit. The SIMD saturation flag is unrelated to FP exceptions.
+pub(crate) fn emit_x86_fp_status(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    fpsr: u8,
+    flags: u8,
+) -> Result<(), AssembleError> {
+    debug_assert_ne!(fpsr, flags);
+    aarch64_asm::jit!(writer;
+        ubfx W(flags), W(fpsr), #7, #1;
+        lsl W(flags), W(flags), #1;
+        bfi W(flags), W(fpsr), #0, #1;
+        ubfx W(fpsr), W(fpsr), #1, #4;
+        orr W(flags), W(flags), W(fpsr), lsl #2
+    )
+}
+
+/// Merge pending exceptions without clearing previously loaded status. DAZ
+/// suppresses new denormal exceptions, including those from host FZ mode.
+pub fn emit_mxcsr(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    mxcsr: u8,
+    fpsr: u8,
+    flags: u8,
+    dst: u8,
+) -> Result<(), AssembleError> {
+    debug_assert_ne!(mxcsr, fpsr);
+    debug_assert_ne!(mxcsr, flags);
+    emit_x86_fp_status(writer, fpsr, flags)?;
+    aarch64_asm::jit!(writer;
+        ubfx W(fpsr), W(mxcsr), #6, #1;
+        bic W(flags), W(flags), W(fpsr), lsl #1;
+        orr W(dst), W(mxcsr), W(flags)
+    )
+}
+
 pub fn emit_preserving_call_stub(
     writer: &mut aarch64_asm::CodeWriter<'_>,
     clobbers: CallClobbers,
@@ -485,13 +522,6 @@ pub trait StateBindings {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct AtomicLockLayout {
-    table: StateOffset,
-    active: StateOffset,
-    mask: u64,
-}
-
 /// Register assignment, state layout, and AArch64 ISA features for one compilation.
 #[derive(Copy, Clone, Debug)]
 pub struct CompileConfig {
@@ -520,10 +550,10 @@ pub struct CompileConfig {
     x87_precision: X87Precision,
     track_x87_exception_status: bool,
     fuse_memory_across_instructions: bool,
-    atomic_locks: Option<AtomicLockLayout>,
     dynamic_unaligned_tso_patches: bool,
     eager_tso_fallbacks: bool,
     precise_fault_flags: bool,
+    simd_denormal_exceptions: bool,
     guest_address_slots: bool,
 }
 
@@ -632,7 +662,7 @@ impl CounterScale {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Aarch64Features(u16);
+pub struct Aarch64Features(u32);
 
 impl Aarch64Features {
     pub const BASELINE: Self = Self::LSE;
@@ -652,6 +682,10 @@ impl Aarch64Features {
     pub const WFXT: Self = Self(1 << 13);
     pub const AVOID_LDAPUR: Self = Self(1 << 14);
     pub const LSE2: Self = Self(1 << 15);
+    pub const HARDWARE_TSO: Self = Self(1 << 16);
+    pub const JSCVT: Self = Self(1 << 17);
+    pub const APPLE_APFLG: Self = Self(1 << 18);
+    pub const APPLE_AFPCR: Self = Self(1 << 19);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -661,6 +695,13 @@ impl Aarch64Features {
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    #[must_use]
+    pub const fn has_apple_apflg(self) -> bool {
+        self.contains(Self::APPLE_APFLG)
+            && self.contains(Self::FLAGM)
+            && self.contains(Self::FLAGM2)
     }
 }
 
@@ -705,10 +746,10 @@ impl CompileConfig {
                 x87_precision: X87Precision::Extended,
                 track_x87_exception_status: true,
                 fuse_memory_across_instructions: false,
-                atomic_locks: None,
                 dynamic_unaligned_tso_patches: true,
                 eager_tso_fallbacks: false,
                 precise_fault_flags: true,
+                simd_denormal_exceptions: false,
                 guest_address_slots: false,
             })
         }
@@ -748,23 +789,6 @@ impl CompileConfig {
         self
     }
 
-    /// The table uses the masked operand address as a byte offset. The active
-    /// slot lets fault recovery release the lock if control leaves the block.
-    #[must_use]
-    pub const fn with_atomic_locks(
-        mut self,
-        table: StateOffset,
-        active: StateOffset,
-        mask: u64,
-    ) -> Self {
-        self.atomic_locks = Some(AtomicLockLayout {
-            table,
-            active,
-            mask,
-        });
-        self
-    }
-
     #[must_use]
     pub const fn with_dynamic_unaligned_tso_patches(mut self, enabled: bool) -> Self {
         self.dynamic_unaligned_tso_patches = enabled;
@@ -775,6 +799,16 @@ impl CompileConfig {
     pub const fn with_eager_tso_fallbacks(mut self, enabled: bool) -> Self {
         self.eager_tso_fallbacks = enabled;
         self
+    }
+
+    #[must_use]
+    pub const fn with_simd_denormal_exceptions(mut self, enabled: bool) -> Self {
+        self.simd_denormal_exceptions = enabled;
+        self
+    }
+
+    fn software_denormal_checks(&self) -> bool {
+        self.simd_denormal_exceptions && !self.features.contains(Aarch64Features::AFP)
     }
 
     #[must_use]
@@ -815,10 +849,14 @@ impl CompileConfig {
         reserve_result: bool,
     ) -> Result<Self, CompileError> {
         let native_flags = bindings.flags();
-        let fixed_gprs = bindings
-            .fixed_gprs()
-            .with(native_flags.pf())
-            .with(native_flags.af());
+        let fixed_gprs = if self.features.has_apple_apflg() {
+            bindings.fixed_gprs()
+        } else {
+            bindings
+                .fixed_gprs()
+                .with(native_flags.pf())
+                .with(native_flags.af())
+        };
         let mut unavailable_gprs = self.gprs.scratch.with(self.state_base);
         if reserve_result {
             unavailable_gprs.insert(self.result);
@@ -1204,7 +1242,12 @@ pub fn compile_with<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
-    let layout = Layout::new(superblock, config.call_clobbers(), pool)?;
+    let layout = Layout::new(
+        superblock,
+        config.call_clobbers(),
+        config.software_denormal_checks(),
+        pool,
+    )?;
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);

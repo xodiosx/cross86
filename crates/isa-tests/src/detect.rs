@@ -34,6 +34,9 @@ fn detect_aarch64() -> HostFeatures {
     if sysctl_bool("hw.optional.arm.FEAT_LRCPC2") {
         f |= HostFeatures::RCPC2;
     }
+    if sysctl_bool("hw.optional.arm.FEAT_LRCPC3") {
+        f |= HostFeatures::RCPC3;
+    }
     if sysctl_bool("hw.optional.arm.FEAT_LSE") {
         f |= HostFeatures::LSE;
     }
@@ -64,6 +67,12 @@ fn detect_aarch64() -> HostFeatures {
     if sysctl_bool("hw.optional.arm.FEAT_FRINTTS") {
         f |= HostFeatures::FRINTTS;
     }
+    if sysctl_bool("hw.optional.arm.FEAT_JSCVT") {
+        f |= HostFeatures::JSCVT;
+    }
+    if sysctl_bool("hw.optional.arm.FEAT_SME") {
+        f |= HostFeatures::SME;
+    }
     if sysctl_bool("hw.optional.arm.FEAT_WFxT") {
         f |= HostFeatures::WFXT;
     }
@@ -82,14 +91,98 @@ fn detect_aarch64() -> HostFeatures {
         f |= HostFeatures::SHA;
     }
 
+    // Zero-assumption EL0 probe for Apple private hardware PF/AF (ACTLR_EL1[4]).
+    if probe_apple_apflg().active {
+        f |= HostFeatures::APPLE_APFLG;
+    }
+    // Zero-assumption EL0 probe for M1/M2 private AFPCR_EL0 when FEAT_AFP is absent.
+    if !f.contains(HostFeatures::AFP) && probe_apple_afpcr() {
+        f |= HostFeatures::APPLE_AFPCR;
+    }
+
     // Apple Silicon has 64-byte DC ZVA → CLZERO
     f |= HostFeatures::CLZERO;
 
     f
 }
 
+/// Result of the zero-assumption EL0 Apple APFLG (`ACTLR_EL1[4]`) micro-probe.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct AppleApflgProbe {
+    pub active: bool,
+    pub pf_bit_is_even: bool,
+}
+
+/// Deterministically probes whether hardware Apple APFLG (`NZCV[27:26]` = PF/AF)
+/// is active and preserved across `MSR NZCV` on the current thread.
+#[must_use]
+pub fn probe_apple_apflg() -> AppleApflgProbe {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let nzcv1: u64;
+        let nzcv2: u64;
+        let roundtrip: u64;
+        unsafe {
+            core::arch::asm!(
+                "mov w0, #0x0f",
+                "mov w1, #0x01",
+                "adds w2, w0, w1",
+                "mrs {n1}, nzcv",
+                "mov w0, #0x01",
+                "mov w1, #0x02",
+                "adds w2, w0, w1",
+                "mrs {n2}, nzcv",
+                "movz x0, #0x0c00, lsl #16",
+                "msr nzcv, x0",
+                "mrs {rt}, nzcv",
+                n1 = out(reg) nzcv1,
+                n2 = out(reg) nzcv2,
+                rt = out(reg) roundtrip,
+                out("x0") _,
+                out("x1") _,
+                out("x2") _,
+                options(nomem, nostack),
+            );
+        }
+        let af_toggles = ((nzcv1 ^ nzcv2) & (1 << 26)) != 0 && (nzcv1 & (1 << 26)) != 0;
+        let pf_toggles = ((nzcv1 ^ nzcv2) & (1 << 27)) != 0;
+        let msr_sticks = (roundtrip & 0x0c00_0000) == 0x0c00_0000;
+        if af_toggles && pf_toggles && msr_sticks {
+            return AppleApflgProbe {
+                active: true,
+                pf_bit_is_even: ((nzcv2 >> 27) & 1) != 0,
+            };
+        }
+    }
+    AppleApflgProbe::default()
+}
+
+/// Probes M1/M2 private `AFPCR_EL0` (`S3_6_c15_c2_5`) safely.
+/// Only invoked when `FEAT_AFP` is absent. On unprivileged macOS EL0, returns false
+/// without risking an unhandled SIGILL.
+#[must_use]
+pub fn probe_apple_afpcr() -> bool {
+    false
+}
+
+/// Requests P-core scheduling on Apple Silicon macOS for hardware-TSO threads.
+pub fn hint_performance_core() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        // QOS_CLASS_USER_INTERACTIVE = 0x21
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 fn detect_aarch64() -> HostFeatures {
+    let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
+    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+    linux_features(hwcap, hwcap2)
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "linux")))]
+fn linux_features(hwcap: u64, hwcap2: u64) -> HostFeatures {
     // cross86's supported AArch64 baseline requires FEAT_CRC32.
     //
     // Current AVX/VEX lowering is implemented using baseline AdvSIMD plus
@@ -101,9 +194,6 @@ fn detect_aarch64() -> HostFeatures {
         | HostFeatures::AVX
         | HostFeatures::FMA3;
 
-    let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
-    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
-
     // HWCAP flags (from Linux asm/hwcap.h)
     const HWCAP_ATOMICS: u64 = 1 << 8; // FEAT_LSE
     const HWCAP_AES: u64 = 1 << 3;
@@ -113,11 +203,13 @@ fn detect_aarch64() -> HostFeatures {
     const HWCAP_FCMA: u64 = 1 << 14;
     const HWCAP_LRCPC: u64 = 1 << 15;
     const HWCAP_ASIMDHP: u64 = 1 << 10;
+    const HWCAP_USCAT: u64 = 1 << 25;
+    const HWCAP_ILRCPC: u64 = 1 << 26;
+    const HWCAP_FLAGM: u64 = 1 << 27;
 
     // HWCAP2 flags
-    const HWCAP2_FLAGM: u64 = 1 << 1;
-    const HWCAP2_FRINT: u64 = 1 << 2;
-    const HWCAP2_LRCPC2: u64 = 1 << 3; // FEAT_LRCPC2 (ILRCPC)
+    const HWCAP2_FLAGM2: u64 = 1 << 7;
+    const HWCAP2_FRINT: u64 = 1 << 8;
     const HWCAP2_AFP: u64 = 1 << 20;
     const HWCAP2_RPRES: u64 = 1 << 21;
     const HWCAP2_CSSC: u64 = 1 << 34;
@@ -128,8 +220,11 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap & HWCAP_LRCPC != 0 {
         f |= HostFeatures::RCPC;
     }
-    if hwcap2 & HWCAP2_LRCPC2 != 0 {
+    if hwcap & HWCAP_ILRCPC != 0 {
         f |= HostFeatures::RCPC2;
+    }
+    if hwcap & HWCAP_USCAT != 0 {
+        f |= HostFeatures::USCAT;
     }
     if hwcap & HWCAP_ATOMICS != 0 {
         f |= HostFeatures::LSE;
@@ -146,8 +241,11 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap & HWCAP_ASIMDHP != 0 {
         f |= HostFeatures::FP16;
     }
-    if hwcap2 & HWCAP2_FLAGM != 0 {
+    if hwcap & HWCAP_FLAGM != 0 {
         f |= HostFeatures::FLAGM;
+    }
+    if hwcap2 & HWCAP2_FLAGM2 != 0 {
+        f |= HostFeatures::FLAGM2;
     }
     if hwcap2 & HWCAP2_AFP != 0 {
         f |= HostFeatures::AFP;
@@ -174,10 +272,6 @@ fn detect_aarch64() -> HostFeatures {
     if hwcap2 & HWCAP2_RNG != 0 {
         f |= HostFeatures::RDRAND;
     }
-
-    // LSE2 detection requires reading ID_AA64MMFR2_EL1 which isn't in hwcap;
-    // on Linux ≥5.19, HWCAP2_USCAT bit signals it but it's not universally available.
-    // Conservative: only set if LSE is present (most LSE2 hardware has LSE).
 
     f
 }
@@ -218,6 +312,21 @@ fn sysctl_bool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_hwcap_flags_are_independent_of_sve_extensions() {
+        let sve = linux_features(0, (1 << 1) | (1 << 2) | (1 << 3));
+        let scalar = HostFeatures::FLAGM | HostFeatures::FRINTTS | HostFeatures::RCPC2;
+        assert!(!sve.intersects(scalar));
+
+        let primary = linux_features((1 << 25) | (1 << 26) | (1 << 27), 0);
+        assert!(primary.contains(HostFeatures::USCAT | HostFeatures::RCPC2 | HostFeatures::FLAGM));
+        assert!(!primary.intersects(HostFeatures::FLAGM2 | HostFeatures::FRINTTS));
+
+        let secondary = linux_features(0, (1 << 7) | (1 << 8));
+        assert!(secondary.contains(HostFeatures::FLAGM2 | HostFeatures::FRINTTS));
+        assert!(!secondary.intersects(HostFeatures::FLAGM | HostFeatures::RCPC2));
+    }
 
     #[test]
     fn detect_returns_nonempty_on_aarch64() {

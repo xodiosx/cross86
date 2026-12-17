@@ -258,6 +258,61 @@ fn vector_memory_policy_respects_explicit_instruction_ordering() {
 }
 
 #[test]
+fn private_memory_has_a_distinct_translation_for_each_x87_mode() {
+    use aarch64_ir::MemoryOrder;
+    let backend = Aarch64Backend::new(
+        HostFeatures::REQUIRED | HostFeatures::RCPC,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let bytes = [
+        0x48, 0x8b, 0x06, // mov rax, [rsi]
+        0x0f, 0x11, 0x07, // movups [rdi], xmm0
+        0xc3,
+    ];
+    let mut domains = Vec::new();
+    for fcw in [0x037f, 0x027f] {
+        for private in [true, false] {
+            let mut ctx = GuestContext::default();
+            ctx.fp_control = fcw;
+            ctx.backend.private_memory = private;
+            let context = backend.context(&ctx);
+            assert!(!domains.contains(&context));
+            domains.push(context);
+            for order in [None, Some(MemoryOrderOverride::Ordered)] {
+                let output = backend
+                    .compiler()
+                    .compile_in(
+                        CompileRequest::new(0x1000),
+                        &OrderedCode {
+                            code: Code {
+                                rip: 0x1000,
+                                bytes: &bytes,
+                            },
+                            queries: &AtomicUsize::new(0),
+                            order,
+                        },
+                        context,
+                    )
+                    .unwrap_or_else(|error| panic!("compile: {error}"));
+                let expected = if private && order.is_none() {
+                    MemoryOrder::Relaxed
+                } else {
+                    MemoryOrder::AcqRel
+                };
+                for rip in [0x1000, 0x1003] {
+                    let access = output
+                        .faults
+                        .iter()
+                        .find_map(|f| (f.guest_ip() == rip).then(|| f.memory()).flatten());
+                    assert_eq!(access.map(|(_, a)| a.order()), Some(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_large_frame_offset_uses_one_sub_immediate() {
     for features in [
         HostFeatures::empty(),
@@ -1275,7 +1330,7 @@ fn performance_x87_omits_pending_exception_delivery() {
 }
 
 #[test]
-fn performance_x87_forwards_arithmetic_without_status_transactions() {
+fn performance_x87_forwards_arithmetic_and_preserves_simd_status() {
     let compile_performance = |bytes| {
         compile_with(
             bytes,
@@ -1329,7 +1384,8 @@ fn performance_x87_forwards_arithmetic_without_status_transactions() {
     };
     assert_eq!(
         arithmetic.code_words().iter().filter(fpsr_access).count(),
-        0
+        4,
+        "each x87 operation saves and restores the pending SIMD flags"
     );
     assert_eq!(
         exact_arithmetic
@@ -2283,6 +2339,24 @@ fn fixed_vector_rounding_does_not_rewrite_fpcr() {
 }
 
 #[test]
+fn packed_fma_chain_fits_with_software_denormal_checks() {
+    let bytes = [0xc4, 0xe2, 0x71, 0x98, 0xc2].repeat(96); // vfmadd132ps xmm0,xmm1,xmm2
+    let output = compile_with(
+        &bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 96,
+            block_limit: 1,
+        }),
+        HostFeatures::AVX | HostFeatures::FMA3,
+        TranslationOptions {
+            simd_denormal_exceptions: true,
+            ..TranslationOptions::default()
+        },
+    );
+    assert_eq!(output.instruction_count, 96);
+}
+
+#[test]
 fn scalar_fp_to_signed_skips_status_transaction() {
     let bytes = [
         0xf2, 0x48, 0x0f, 0x2c, 0xc0, // cvttsd2si rax,xmm0
@@ -2823,7 +2897,7 @@ fn byte_lock_needs_no_alignment_fallback() {
 }
 
 #[test]
-fn hardware_atomics_participate_in_split_lock_exclusion() {
+fn aligned_atomics_do_not_acquire_a_software_lock() {
     for bytes in [
         &[0xf0, 0x00, 0x07][..],         // lock add [rdi], al
         &[0xf0, 0x66, 0x01, 0x07],       // lock add [rdi], ax
@@ -2841,19 +2915,13 @@ fn hardware_atomics_participate_in_split_lock_exclusion() {
         );
         let words = output.code_words();
         let state = u32::from(JIT_ABI.context);
-        let claim = words
-            .iter()
-            .position(|word| word & !((31 << 16) | (31 << 5)) == enc::casal(3, 0, state, 0))
-            .expect("claim a slot with the current context");
-        let release = words
-            .iter()
-            .position(|word| word & !(31 << 5) == enc::stlr(3, 31, 0))
-            .expect("release the slot");
-        assert!(claim < release, "{bytes:x?}");
-        if let Some(hot) = output.atomic_slow_paths.first() {
-            let fault = hot.fault_offset as usize / 4;
-            assert!(claim < fault && fault < release, "{bytes:x?}");
-        }
+        assert!(
+            !words.iter().any(|word| {
+                word & !((31 << 16) | (31 << 5)) == enc::casal(3, 0, state, 0)
+                    || word & !(31 << 5) == enc::stlr(3, 31, 0)
+            }),
+            "{bytes:x?}"
+        );
     }
 }
 
@@ -6222,6 +6290,174 @@ fn production_entry_executes_runtime_abi() {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn rdsspd_and_rdsspq_preserve_destination_and_flags_when_executed() {
+    use runtime::context::Gpr;
+
+    let run_block = |bytes: &[u8], init: &dyn Fn(&mut GuestContext)| -> GuestContext {
+        let output = compile_request(
+            bytes,
+            CompileRequest::new(0x1000).with_budget(BlockBudget {
+                instruction_limit: 16,
+                block_limit: 1,
+            }),
+        );
+        let code_bytes = core::mem::size_of_val(output.code_words());
+        let stubs = super::RuntimeStubs::new(HostFeatures::empty());
+        let stub_bytes = core::mem::size_of_val(stubs.words());
+        let memory = unsafe {
+            // SAFETY: the mapping is released before `run_block` returns.
+            libc::mmap(
+                core::ptr::null_mut(),
+                code_bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let stub_memory = unsafe {
+            // SAFETY: the mapping is released before `run_block` returns.
+            libc::mmap(
+                core::ptr::null_mut(),
+                stub_bytes,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(stub_memory, libc::MAP_FAILED);
+        unsafe {
+            // SAFETY: MAP_JIT permits writes while the per-thread write gate is disabled.
+            pthread_jit_write_protect_np(0);
+            core::ptr::copy_nonoverlapping(
+                output.code_words().as_ptr(),
+                memory.cast(),
+                output.code_words().len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                stubs.words().as_ptr(),
+                stub_memory.cast(),
+                stubs.words().len(),
+            );
+            sys_icache_invalidate(memory.cast_const(), code_bytes);
+            sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
+            pthread_jit_write_protect_np(1);
+        }
+
+        let entry = unsafe {
+            // SAFETY: `memory` contains one complete AArch64 block using the runtime entry ABI.
+            core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
+                memory,
+            )
+        };
+        let mut guest_stack = [0_u64; 32];
+        guest_stack[24] = 0x9000;
+        let stack_top = core::ptr::addr_of_mut!(guest_stack[24]) as u64;
+        let ret_cache = [0_u64; 16];
+        let mut callret = [0_u64; 64];
+        let callret_base = callret.as_mut_ptr() as u64;
+        let callret_end = callret_base + core::mem::size_of_val(&callret) as u64;
+        let mut context = GuestContext::default();
+        let stub_base = stub_memory as u64;
+        context.rip = 0x1000;
+        context.gpr[Gpr::Rsp.index()] = stack_top;
+        context.runtime.ret_cache_ptr = ret_cache.as_ptr() as u64;
+        context.runtime.ret_cache_mask = 0;
+        context.runtime.callret_stack_ptr = callret_end;
+        context.runtime.callret_stack_base = callret_base;
+        context.runtime.callret_stack_guard_start = callret_base;
+        context.runtime.callret_stack_end = callret_end;
+        context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
+        context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
+        context.runtime.jit_return_miss_entry = stubs.return_miss_entry(stub_base);
+        context.runtime.jit_return_entry = stubs.return_entry(stub_base);
+        context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
+        context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
+        context.backend.jit_return_cache_entry = stubs.return_cache_entry(stub_base);
+        context.backend.jit_return_lookup_entry = stubs.return_lookup_entry(stub_base);
+        context.backend.jit_link_miss_entry = stubs.link_miss_entry(stub_base);
+        init(&mut context);
+
+        let result = unsafe {
+            // SAFETY: the generated block receives a valid mutable guest context.
+            entry(&mut context)
+        };
+        assert_eq!(result, encode_host_exit());
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Ret));
+
+        unsafe {
+            // SAFETY: both mappings were created above with these exact sizes.
+            assert_eq!(libc::munmap(memory, code_bytes), 0);
+            assert_eq!(libc::munmap(stub_memory, stub_bytes), 0);
+        }
+        context
+    };
+
+    // mov rax, -1 ; rdsspq rax ; ret -> rax remains 0xFFFFFFFFFFFFFFFF
+    let ctx = run_block(
+        &[
+            0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax, -1
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0xc3, // ret
+        ],
+        &|_| {},
+    );
+    assert_eq!(ctx.gpr[0], 0xffff_ffff_ffff_ffff);
+
+    // mov eax, -1 ; rdsspd eax ; ret -> rax remains 0x00000000FFFFFFFF
+    let ctx = run_block(
+        &[
+            0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|_| {},
+    );
+    assert_eq!(ctx.gpr[0], 0x0000_0000_ffff_ffff);
+
+    // preset rax = 0x1122334455667788 ; rdsspd eax ; ret -> upper and lower 32 bits remain untouched
+    let ctx = run_block(
+        &[
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|c| c.gpr[0] = 0x1122_3344_5566_7788,
+    );
+    assert_eq!(ctx.gpr[0], 0x1122_3344_5566_7788);
+
+    // xor eax, eax ; rdsspq rax ; test rax, rax ; ret -> rax == 0 and ZF == 1
+    let ctx = run_block(
+        &[
+            0x31, 0xc0, // xor eax, eax
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0x48, 0x85, 0xc0, // test rax, rax
+            0xc3, // ret
+        ],
+        &|c| c.gpr[0] = 0xdead_beef,
+    );
+    assert_eq!(ctx.gpr[0], 0);
+    assert_ne!(ctx.reconstruct_rflags() & (1 << 6), 0);
+
+    // rdsspd / rdsspq also preserve pre-existing flags.
+    let ctx = run_block(
+        &[
+            0xf3, 0x48, 0x0f, 0x1e, 0xc8, // rdsspq rax
+            0xf3, 0x0f, 0x1e, 0xc8, // rdsspd eax
+            0xc3, // ret
+        ],
+        &|c| {
+            c.gpr[0] = 0xdead_beef_cafe_babe;
+            c.set_rflags(0xa97);
+        },
+    );
+    assert_eq!(ctx.gpr[0], 0xdead_beef_cafe_babe);
+    assert_eq!(ctx.reconstruct_rflags() & 0x8d5, 0xa97 & 0x8d5);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *const libc::c_void, len: usize);
@@ -8212,6 +8448,7 @@ fn audit_regressions_native_execution_afp_and_performance() {
 
     for features in [
         HostFeatures::empty(),
+        HostFeatures::RPRES,
         HostFeatures::AFP,
         HostFeatures::AFP | HostFeatures::RPRES,
     ] {
@@ -8443,5 +8680,468 @@ fn audit_regressions_native_execution_afp_and_performance() {
     assert_eq!(
         &x87_buf[64..74],
         &[0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xdd, 0xdd, 0xfd, 0x3f]
+    );
+
+    // FEAT_RPRES without FEAT_AFP must still emit Newton-Raphson refinement so
+    // RCPPS/RSQRTPS stay within x86's 1.5 * 2^-12 relative error bound.
+    let inputs = [1.3_f32, 3.0_f32, 7.0_f32, 13.7_f32];
+    let limit = 1.5_f32 / 4096.0_f32;
+    // movups xmm0, [rdi]; rcpps xmm1, xmm0; rsqrtps xmm2, xmm0;
+    // movups [rdi+16], xmm1; movups [rdi+32], xmm2; ret
+    let rcp_code = &[
+        0x0f, 0x10, 0x07, 0x0f, 0x53, 0xc8, 0x0f, 0x52, 0xd0, 0x0f, 0x11, 0x4f, 0x10, 0x0f, 0x11,
+        0x57, 0x20, 0xc3,
+    ];
+    for features in [
+        HostFeatures::empty(),
+        HostFeatures::RPRES,
+        HostFeatures::AFP,
+        HostFeatures::AFP | HostFeatures::RPRES,
+    ] {
+        let mut buf = [0.0_f32; 12];
+        buf[0..4].copy_from_slice(&inputs);
+        let ptr = buf.as_mut_ptr() as u64;
+        run_code(rcp_code, features, perf_opts, &|c| {
+            c.gpr[Gpr::Rdi.index()] = ptr;
+        });
+        for i in 0..4 {
+            let exact_rcp = 1.0_f32 / inputs[i];
+            let err_rcp = (buf[4 + i] - exact_rcp).abs() / exact_rcp;
+            assert!(
+                err_rcp <= limit,
+                "RCPPS lane {i} with {features:?}: err={err_rcp} > {limit}"
+            );
+            let exact_rsqrt = 1.0_f32 / inputs[i].sqrt();
+            let err_rsqrt = (buf[8 + i] - exact_rsqrt).abs() / exact_rsqrt;
+            assert!(
+                err_rsqrt <= limit,
+                "RSQRTPS lane {i} with {features:?}: err={err_rsqrt} > {limit}"
+            );
+        }
+    }
+
+    // Live M3 Max verification of FPCR.NEP zero-INS scalar FP upper-lane preservation.
+    let scalar_ops = &[
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+        0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+        0xf3, 0x0f, 0x5c, 0xc1, // subss xmm0, xmm1
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0xf3, 0x0f, 0x5f, 0xc1, // maxss xmm0, xmm1
+        0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+        0xc3, // ret
+    ];
+    let init_scalar = |c: &mut GuestContext| {
+        c.xmm[0] = [
+            0x00, 0x00, 0x40, 0x40, // 3.0f
+            0x01, 0x00, 0xad, 0xde, // 0xdead0001
+            0x02, 0x00, 0xad, 0xde, // 0xdead0002
+            0x03, 0x00, 0xad, 0xde, // 0xdead0003
+        ];
+        c.xmm[1] = [
+            0x00, 0x00, 0x00, 0x40, // 2.0f
+            0x01, 0x00, 0xef, 0xbe, // 0xbeef0001
+            0x02, 0x00, 0xef, 0xbe, // 0xbeef0002
+            0x03, 0x00, 0xef, 0xbe, // 0xbeef0003
+        ];
+    };
+    let ref_scalar = run_code(scalar_ops, HostFeatures::REQUIRED, perf_opts, &init_scalar);
+    let afp_scalar = run_code(
+        scalar_ops,
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        perf_opts,
+        &init_scalar,
+    );
+    assert_eq!(afp_scalar.xmm[0], ref_scalar.xmm[0]);
+    assert_eq!(&afp_scalar.xmm[0][4..16], &ref_scalar.xmm[0][4..16]);
+    assert_eq!(
+        &afp_scalar.xmm[0][4..16],
+        &[0x01, 0x00, 0xad, 0xde, 0x02, 0x00, 0xad, 0xde, 0x03, 0x00, 0xad, 0xde]
+    );
+
+    // Live M3 Max verification of guarded FJCVTZS (!FRINTTS && JSCVT) across 22 double edge cases.
+    let cvt_bytes = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3]; // cvttsd2si eax, xmm0; ret
+    let edge_cases: &[f64] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        42.0,
+        -42.0,
+        1.5,
+        -1.5,
+        2147483647.0,
+        -2147483648.0,
+        2147483648.0,
+        -2147483649.0,
+        -2147483648.5,
+        4294967296.0,
+        -4294967296.0,
+        1e20,
+        -1e20,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e-310,
+        -1e-310,
+    ];
+    for &val in edge_cases {
+        let init_val = |c: &mut GuestContext| {
+            c.xmm[0] = [0_u8; 16];
+            c.xmm[0][0..8].copy_from_slice(&val.to_bits().to_le_bytes());
+        };
+        let ref_ctx = run_code(
+            cvt_bytes,
+            HostFeatures::REQUIRED | HostFeatures::FRINTTS,
+            perf_opts,
+            &init_val,
+        );
+        let jscvt_ctx = run_code(
+            cvt_bytes,
+            HostFeatures::REQUIRED | HostFeatures::JSCVT,
+            perf_opts,
+            &init_val,
+        );
+        assert_eq!(
+            jscvt_ctx.gpr[0], ref_ctx.gpr[0],
+            "FJCVTZS mismatch for {val:?}"
+        );
+        assert_eq!(
+            jscvt_ctx.mxcsr & 0x3f,
+            ref_ctx.mxcsr & 0x3f,
+            "FJCVTZS MXCSR flags mismatch for {val:?}"
+        );
+    }
+
+    // Live M3 Max verification of AFP+RPRES estimate MXCSR cleanliness.
+    let est = &[
+        0x0f, 0x53, 0xc1, // rcpps xmm0, xmm1
+        0x0f, 0x52, 0xd3, // rsqrtps xmm2, xmm3
+        0xf3, 0x0f, 0x53, 0xc1, // rcpss xmm0, xmm1
+        0xf3, 0x0f, 0x52, 0xd3, // rsqrtss xmm2, xmm3
+        0xc3,
+    ];
+    let est_ctx = run_code(
+        est,
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::RPRES,
+        perf_opts,
+        &|c: &mut GuestContext| {
+            c.mxcsr = 0x1f80;
+            let x1: [u32; 4] = [0x0000_0000, 0x8000_0000, 0xbf80_0000, 0x7f80_0001];
+            let x3: [u32; 4] = [0x0000_0000, 0xbf80_0000, 0xff80_0000, 0x7f80_0001];
+            for (i, w) in x1.iter().enumerate() {
+                c.xmm[1][i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for (i, w) in x3.iter().enumerate() {
+                c.xmm[3][i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        },
+    );
+    assert_eq!(
+        est_ctx.mxcsr & 0x3f,
+        0,
+        "AFP+RPRES FRECPE/FRSQRTE must not raise MXCSR exception flags"
+    );
+
+    // Live M3 Max verification of FPCR.NEP upper-lane preservation for roundsd/cvtsd2ss/cvtss2sd/cvtsi2sd.
+    let scalar_ops = &[
+        0x66, 0x0f, 0x3a, 0x0b, 0xc1, 0x0b, // roundsd xmm0, xmm1, 0xb
+        0xf2, 0x0f, 0x5a, 0xc1, // cvtsd2ss xmm0, xmm1
+        0xf3, 0x0f, 0x5a, 0xd3, // cvtss2sd xmm2, xmm3
+        0xf2, 0x48, 0x0f, 0x2a, 0xd0, // cvtsi2sd xmm2, rax
+        0xc3,
+    ];
+    let nep_ctx = run_code(
+        scalar_ops,
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        perf_opts,
+        &|c: &mut GuestContext| {
+            c.gpr[0] = 777;
+            c.xmm[0][0..8].copy_from_slice(&1.5_f64.to_bits().to_le_bytes());
+            c.xmm[0][8..16].copy_from_slice(&0xfeed_face_1234_5678_u64.to_le_bytes());
+            c.xmm[1][0..8].copy_from_slice(&3.75_f64.to_bits().to_le_bytes());
+            c.xmm[2][0..8].copy_from_slice(&2.25_f64.to_bits().to_le_bytes());
+            c.xmm[2][8..16].copy_from_slice(&0xdead_beef_cafe_babe_u64.to_le_bytes());
+            c.xmm[3][0..4].copy_from_slice(&4.5_f32.to_bits().to_le_bytes());
+        },
+    );
+    assert_eq!(
+        u64::from_le_bytes(nep_ctx.xmm[0][8..16].try_into().unwrap_or([0; 8])),
+        0xfeed_face_1234_5678_u64,
+        "roundsd+cvtsd2ss must preserve xmm0[127:64]"
+    );
+    assert_eq!(
+        u64::from_le_bytes(nep_ctx.xmm[2][8..16].try_into().unwrap_or([0; 8])),
+        0xdead_beef_cafe_babe_u64,
+        "cvtss2sd+cvtsi2sd must preserve xmm2[127:64]"
+    );
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(
+            nep_ctx.xmm[2][0..8].try_into().unwrap_or([0; 8])
+        )),
+        777.0_f64
+    );
+
+    // Live M3 Max verification of all 8 SSE CMPSD predicates (0..8) with scalar NEON fcm*:
+    // verify exact lane-0 mask, upper-lane preservation, MXCSR.IE, and preserved CF across CMPSD.
+    let pairs: &[(u64, u64)] = &[
+        (1.0_f64.to_bits(), 2.0_f64.to_bits()),
+        (2.0_f64.to_bits(), 1.0_f64.to_bits()),
+        (1.5_f64.to_bits(), 1.5_f64.to_bits()),
+        (0.0_f64.to_bits(), (-0.0_f64).to_bits()),
+        (0x7ff8_0000_0000_0001_u64, 1.0_f64.to_bits()), // qNaN, 1.0
+        (0x7ff0_0000_0000_0001_u64, 1.0_f64.to_bits()), // sNaN, 1.0
+    ];
+    for imm in 0_u8..8 {
+        // stc; cmpsd xmm0, xmm1, imm; setc al; ret
+        let code = [0xf9, 0xf2, 0x0f, 0xc2, 0xc1, imm, 0x0f, 0x92, 0xc0, 0xc3];
+        for &(a_bits, b_bits) in pairs {
+            let a = f64::from_bits(a_bits);
+            let b = f64::from_bits(b_bits);
+            let a_nan = a.is_nan();
+            let b_nan = b.is_nan();
+            let any_nan = a_nan || b_nan;
+            let any_snan = (a_nan && (a_bits & (1_u64 << 51)) == 0)
+                || (b_nan && (b_bits & (1_u64 << 51)) == 0);
+            let expected_true = match imm {
+                0 => !any_nan && a == b,
+                1 => !any_nan && a < b,
+                2 => !any_nan && a <= b,
+                3 => any_nan,
+                4 => any_nan || a != b,
+                5 => any_nan || !(a < b),
+                6 => any_nan || !(a <= b),
+                7 => !any_nan,
+                _ => unreachable!(),
+            };
+            let signaling = matches!(imm, 1 | 2 | 5 | 6);
+            let expected_ie = u32::from(any_snan || (signaling && any_nan));
+            let ctx = run_code(
+                &code,
+                HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::FLAGM,
+                perf_opts,
+                &|c: &mut GuestContext| {
+                    c.mxcsr = 0x1f80;
+                    c.xmm[0][0..8].copy_from_slice(&a_bits.to_le_bytes());
+                    c.xmm[0][8..16].copy_from_slice(&0xfeed_face_1234_5678_u64.to_le_bytes());
+                    c.xmm[1][0..8].copy_from_slice(&b_bits.to_le_bytes());
+                    c.xmm[1][8..16].copy_from_slice(&0x7ff0_0000_0000_0001_u64.to_le_bytes());
+                },
+            );
+            let got_lo = u64::from_le_bytes(ctx.xmm[0][0..8].try_into().unwrap_or([0; 8]));
+            let got_hi = u64::from_le_bytes(ctx.xmm[0][8..16].try_into().unwrap_or([0; 8]));
+            assert_eq!(
+                got_lo,
+                if expected_true { u64::MAX } else { 0 },
+                "CMPSD imm={imm} mask mismatch for ({a_bits:#x}, {b_bits:#x})"
+            );
+            assert_eq!(got_hi, 0xfeed_face_1234_5678_u64, "CMPSD upper lane clobbered");
+            assert_eq!(
+                ctx.mxcsr & 1,
+                expected_ie,
+                "CMPSD imm={imm} MXCSR.IE mismatch for ({a_bits:#x}, {b_bits:#x})"
+            );
+            assert_eq!(ctx.gpr[0] & 0xff, 1, "CMPSD imm={imm} must preserve CF");
+        }
+    }
+}
+
+#[test]
+fn apple_silicon_fpcr_nep_eliminates_ins_and_preserves_upper_lanes() {
+    let bytes = &[
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+        0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+        0xf3, 0x0f, 0x5c, 0xc1, // subss xmm0, xmm1
+        0xf3, 0x0f, 0x5d, 0xc1, // minss xmm0, xmm1
+        0xf3, 0x0f, 0x5f, 0xc1, // maxss xmm0, xmm1
+        0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+        0xc3, // ret
+    ];
+    let opts = TranslationOptions::default();
+    let without_afp = compile_with(bytes, CompileRequest::new(0x1000), HostFeatures::REQUIRED, opts);
+    let with_afp = compile_with(
+        bytes,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        opts,
+    );
+    let count_ins = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x6E00_0400)
+            .count()
+    };
+    let ins_base = count_ins(without_afp.code_words());
+    let ins_afp = count_ins(with_afp.code_words());
+    assert!(ins_base >= 6, "expected INS without AFP, got {ins_base}");
+    assert_eq!(ins_afp, 0, "expected 0 INS under FPCR.NEP, got {ins_afp}");
+    assert!(
+        with_afp.code_words().len() < without_afp.code_words().len(),
+        "expected smaller code under FPCR.NEP: {} vs {}",
+        with_afp.code_words().len(),
+        without_afp.code_words().len()
+    );
+}
+
+#[test]
+fn apple_silicon_hardware_tso_fences_and_jscvt_codegen() {
+    // lfence; sfence; mfence; ret
+    let fences = &[0x0f, 0xae, 0xe8, 0x0f, 0xae, 0xf8, 0x0f, 0xae, 0xf0, 0xc3];
+    let sw_opts = TranslationOptions {
+        use_hardware_tso: false,
+        ..TranslationOptions::default()
+    };
+    let hw_opts = TranslationOptions {
+        use_hardware_tso: true,
+        ..TranslationOptions::default()
+    };
+    let sw = compile_with(fences, CompileRequest::new(0x1000), HostFeatures::REQUIRED, sw_opts);
+    let hw = compile_with(
+        fences,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::HARDWARE_TSO,
+        hw_opts,
+    );
+    const DMB_ISHLD: u32 = 0xD503_39BF;
+    const DMB_ISHST: u32 = 0xD503_3ABF;
+    const DMB_ISH: u32 = 0xD503_3BBF;
+    const ISB: u32 = 0xD503_3FDF;
+    assert!(sw.code_words().contains(&DMB_ISHLD));
+    assert!(sw.code_words().contains(&DMB_ISHST));
+    assert!(sw.code_words().contains(&DMB_ISH));
+    assert!(
+        !hw.code_words().contains(&DMB_ISHLD),
+        "LFENCE under hardware TSO should use ISB"
+    );
+    assert!(
+        hw.code_words().contains(&ISB),
+        "LFENCE under hardware TSO must emit ISB"
+    );
+    assert!(
+        hw.code_words().contains(&DMB_ISHST),
+        "SFENCE must keep DMB ISHST for STNP"
+    );
+    assert!(
+        hw.code_words().contains(&DMB_ISH),
+        "MFENCE must keep DMB ISH"
+    );
+
+    // cvttsd2si eax, xmm0; ret
+    let cvt = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3];
+    let jscvt_out = compile_with(
+        cvt,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::JSCVT,
+        sw_opts,
+    );
+    assert!(
+        jscvt_out
+            .code_words()
+            .iter()
+            .any(|&w| (w & 0xFFFF_FC00) == 0x1E7E_0000),
+        "expected guarded FJCVTZS when JSCVT=1 and FRINTTS=0"
+    );
+
+    // Verify M1/M2 APPLE_AFPCR encoding in RuntimeStubs and LDMXCSR
+    let stubs = crate::compile::abi::RuntimeStubs::new(
+        HostFeatures::REQUIRED | HostFeatures::APPLE_AFPCR,
+    );
+    assert!(
+        stubs
+            .words()
+            .iter()
+            .any(|&w| (w & 0xFFFF_FFE0) == 0xD51E_F2A0),
+        "expected MSR S3_6_c15_c2_5 in RuntimeStubs when APPLE_AFPCR=1"
+    );
+    assert_eq!(aarch64_asm::enc::xaflag(), 0xD500_403F);
+    assert_eq!(aarch64_asm::enc::fjcvtzs(0, 1), 0x1E7E_0020);
+}
+
+#[test]
+fn apple_silicon_afp_rpres_elides_fpsr_guard_and_nep_round_cvt() {
+    // rcpps xmm0, xmm1; rsqrtps xmm2, xmm3; rcpss xmm0, xmm1; rsqrtss xmm2, xmm3; ret
+    let est = &[
+        0x0f, 0x53, 0xc1, // rcpps xmm0, xmm1
+        0x0f, 0x52, 0xd3, // rsqrtps xmm2, xmm3
+        0xf3, 0x0f, 0x53, 0xc1, // rcpss xmm0, xmm1
+        0xf3, 0x0f, 0x52, 0xd3, // rsqrtss xmm2, xmm3
+        0xc3,
+    ];
+    let opts = TranslationOptions::default();
+    let rpres_only = compile_with(
+        est,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::RPRES,
+        opts,
+    );
+    let afp_rpres = compile_with(
+        est,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::RPRES,
+        opts,
+    );
+    let count_fpsr_sysreg = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFDF_FFE0) == 0xD51B_4420) // MRS/MSR FPSR
+            .count()
+    };
+    assert!(
+        count_fpsr_sysreg(rpres_only.code_words()) >= 8,
+        "without AFP, estimates must save/restore FPSR"
+    );
+    assert_eq!(
+        count_fpsr_sysreg(afp_rpres.code_words()),
+        0,
+        "with AFP+RPRES, FRECPE/FRSQRTE must not emit MRS/MSR FPSR"
+    );
+
+    // roundsd xmm0, xmm1, 0xb; cvtsd2ss xmm0, xmm1; cvtss2sd xmm2, xmm3; cvtsi2sd xmm2, rax; ret
+    let scalar_ops = &[
+        0x66, 0x0f, 0x3a, 0x0b, 0xc1, 0x0b, // roundsd xmm0, xmm1, 0xb
+        0xf2, 0x0f, 0x5a, 0xc1, // cvtsd2ss xmm0, xmm1
+        0xf3, 0x0f, 0x5a, 0xd3, // cvtss2sd xmm2, xmm3
+        0xf2, 0x48, 0x0f, 0x2a, 0xd0, // cvtsi2sd xmm2, rax
+        0xc3,
+    ];
+    let base = compile_with(scalar_ops, CompileRequest::new(0x1000), HostFeatures::REQUIRED, opts);
+    let afp = compile_with(
+        scalar_ops,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP,
+        opts,
+    );
+    let count_ins = |code: &[u32]| {
+        code.iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x6E00_0400)
+            .count()
+    };
+    assert!(count_ins(base.code_words()) >= 4);
+    assert_eq!(
+        count_ins(afp.code_words()),
+        0,
+        "expected 0 INS for roundsd/cvtsd2ss/cvtss2sd/cvtsi2sd under FPCR.NEP"
+    );
+
+    // Verify CMPLTSD/CMPLTSS/CMPEQSD do not clobber NZCV (zero MRS/MSR NZCV around live flags).
+    let cmp_with_live_flags = &[
+        0x48, 0x01, 0xd8, // add rax, rbx (live NZCV across cmpltsd/cmpltss)
+        0xf2, 0x0f, 0xc2, 0xc1, 0x01, // cmpltsd xmm0, xmm1
+        0xf3, 0x0f, 0xc2, 0xd3, 0x01, // cmpltss xmm2, xmm3
+        0xf2, 0x0f, 0xc2, 0xc1, 0x00, // cmpeqsd xmm0, xmm1
+        0x0f, 0x92, 0xc0, // setc al
+        0xc3,
+    ];
+    let cmp_out = compile_with(
+        cmp_with_live_flags,
+        CompileRequest::new(0x1000),
+        HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::FLAGM,
+        opts,
+    );
+    let nzcv_sysregs = cmp_out
+        .code_words()
+        .iter()
+        .filter(|&&w| (w & 0xFFDF_FFE0) == 0xD51B_4200) // MRS/MSR NZCV
+        .count();
+    assert_eq!(
+        nzcv_sysregs, 0,
+        "scalar FP mask compare must not emit MRS/MSR NZCV"
     );
 }

@@ -18,9 +18,9 @@ use runtime::execution::{
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::{FrontendThread, GuestMode};
 use runtime::helpers::{
-    XSAVE_AREA_ALIGNMENT, XstateByteRanges, cross86_xrstor, cross86_xsave, cross86_xsavec,
-    integer_divide, legacy_state_written_ranges, restore_legacy_state, save_legacy_state,
-    xsave_area_size, xsave_read_ranges, xsave_written_ranges,
+    XSAVE_AREA_ALIGNMENT, XstateByteRanges, integer_divide, legacy_state_written_ranges,
+    restore_extended_state, restore_legacy_state, save_extended_state, save_legacy_state,
+    xsave_area_size, xsave_read_ranges, xsave_written_ranges_in_mode,
 };
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     callret::guarded_callret_stack,
     fault::{LinuxHostFaultError, LinuxHostFaultThread},
     host_abi as libc,
-    process::GuestMemoryAccessError,
+    process::{GuestMemoryAccessError, StateReads},
     signal, snap,
     syscall::{
         CacheInvalidation, CapturedX64SyscallArgs, CapturedX86SyscallArgs, X64Sysno, X86Sysno,
@@ -597,6 +597,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         true
     }
 
+    pub(crate) fn prepare_vfork(&mut self) {
+        self.syscall_dispatcher.prepare_vfork();
+    }
+
+    pub(crate) fn after_vfork_exec(&mut self) {
+        self.host_fault_thread.after_vfork_exec();
+    }
+
     pub(crate) fn after_process_clone_child(&mut self) {
         self.host_fault_thread.after_process_clone_child();
     }
@@ -610,12 +618,16 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
     }
 
     pub(crate) fn bind_async_driver(
-        &self,
+        &mut self,
         driver: *mut c_void,
         entry: unsafe extern "C" fn(*mut c_void, *mut GuestContext) -> !,
+        group: Option<&alloc::sync::Arc<crate::fault::SplitLocks>>,
     ) {
-        self.host_fault_thread
-            .bind_async_driver(driver, entry as usize as u64);
+        let id = self.thread().identity();
+        let activity =
+            self.host_fault_thread
+                .bind_async_driver(driver, entry as usize as u64, group, id);
+        self.thread_mut().activity = Some(activity);
     }
 
     fn run_guest_block(
@@ -746,49 +758,7 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                     .complete_instruction_retry();
             }
 
-            if trap_flag_single_step
-                && !matches!(
-                    exit_tag,
-                    ExitTag::Trap
-                        | ExitTag::Syscall
-                        | ExitTag::Cpuid
-                        | ExitTag::Xsave
-                        | ExitTag::Xrstor
-                        | ExitTag::StateSave
-                        | ExitTag::StateRestore
-                        | ExitTag::EnvironmentCall
-                        | ExitTag::IntegerDivide
-                )
-            {
-                execution.exit_record =
-                    runtime::execution::ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
-                execution.synchronous_fault = Some(SynchronousFault::with_cause(
-                    TrapVector::Db,
-                    ExceptionCause::DebugSingleStep,
-                    0,
-                ));
-                exit_tag = ExitTag::Trap;
-            }
             if self.process.take_debug_interrupt() {
-                return Ok(LinuxRunState::Stopped(debug_step_execution(
-                    execution,
-                    guest_context.rip,
-                )));
-            }
-            if debug_single_step
-                && !matches!(
-                    exit_tag,
-                    ExitTag::Trap
-                        | ExitTag::Syscall
-                        | ExitTag::Cpuid
-                        | ExitTag::Xsave
-                        | ExitTag::Xrstor
-                        | ExitTag::StateSave
-                        | ExitTag::StateRestore
-                        | ExitTag::EnvironmentCall
-                        | ExitTag::IntegerDivide
-                )
-            {
                 return Ok(LinuxRunState::Stopped(debug_step_execution(
                     execution,
                     guest_context.rip,
@@ -801,66 +771,45 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         // process CPUID table before every translated entry.
                         cross86_cpuid_helper(guest_context, 0);
                     }
-                    continue;
                 }
-                ExitTag::Xsave | ExitTag::Xrstor => {
+                ExitTag::Xsave | ExitTag::Xrstor | ExitTag::StateSave | ExitTag::StateRestore => {
                     let address = execution.exit_record.arg1;
-                    let write = exit_tag == ExitTag::Xsave;
-                    let compact = write && execution.exit_record.reserved != 0;
-                    let helper = if write {
-                        if compact {
-                            cross86_xsavec
-                        } else {
-                            cross86_xsave
-                        }
-                    } else {
-                        cross86_xrstor
-                    };
-                    if let Some(fault) = execute_xstate(
-                        &self.process,
-                        guest_context,
-                        address,
-                        write,
-                        compact,
-                        helper,
-                    ) {
-                        guest_context.rip = execution.exit_record.rip;
-                        execution.exit_record =
-                            ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
-                        if fault.trap_vector() == Some(TrapVector::Pf) {
-                            execution.exit_record.arg0 = address;
-                        }
-                        execution.synchronous_fault = Some(fault);
-                        return Ok(LinuxRunState::Fault(execution));
-                    }
-                    continue;
-                }
-                ExitTag::StateSave | ExitTag::StateRestore => {
-                    let address = execution.exit_record.arg1;
-                    let write = exit_tag == ExitTag::StateSave;
-                    let format = LegacyStateFormat::decode(execution.exit_record.reserved)
-                        .unwrap_or_else(|| unreachable!("backend emitted a valid state format"));
                     let guest_mode = self
                         .thread()
-                        .guest_mode_for_context(guest_context, self.process.guest_mode());
-                    if let Some(fault) = execute_legacy_state(
-                        &self.process,
-                        guest_context,
-                        guest_mode,
-                        address,
-                        write,
-                        format,
-                    ) {
+                        .guest_mode_for_context(guest_context, self.guest_mode);
+                    let fault = if matches!(exit_tag, ExitTag::Xsave | ExitTag::Xrstor) {
+                        let write = exit_tag == ExitTag::Xsave;
+                        let compact = write && execution.exit_record.reserved != 0;
+                        execute_xstate(
+                            &self.process,
+                            guest_context,
+                            guest_mode,
+                            address,
+                            write,
+                            compact,
+                        )
+                    } else {
+                        let format = LegacyStateFormat::decode(execution.exit_record.reserved)
+                            .unwrap_or_else(|| {
+                                unreachable!("backend emitted a valid state format")
+                            });
+                        execute_legacy_state(
+                            &self.process,
+                            guest_context,
+                            guest_mode,
+                            address,
+                            exit_tag == ExitTag::StateSave,
+                            format,
+                        )
+                    };
+                    if let Some((fault, fault_addr)) = fault {
                         guest_context.rip = execution.exit_record.rip;
                         execution.exit_record =
                             ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
-                        if fault.trap_vector() == Some(TrapVector::Pf) {
-                            execution.exit_record.arg0 = address;
-                        }
+                        execution.exit_record.arg0 = fault_addr;
                         execution.synchronous_fault = Some(fault);
                         return Ok(LinuxRunState::Fault(execution));
                     }
-                    continue;
                 }
                 ExitTag::EnvironmentCall => {
                     unsafe {
@@ -871,7 +820,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                             u64::from(execution.exit_record.reserved),
                         );
                     }
-                    continue;
                 }
                 ExitTag::IntegerDivide => {
                     let operation = IntegerDivide::decode(execution.exit_record.reserved)
@@ -888,7 +836,6 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         execution.synchronous_fault = Some(fault);
                         return Ok(LinuxRunState::Fault(execution));
                     }
-                    continue;
                 }
                 ExitTag::Syscall => {
                     // x86-64 SYSCALL stores the resume RIP in RCX. INT 0x80
@@ -1028,6 +975,11 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                             return Ok(LinuxRunState::ThreadExited(code));
                         }
                         LinuxSyscallOutcome::CloneRequested(request) => {
+                            // The parent and the new task must both start in
+                            // the shared domain before either can reenter JIT code.
+                            if request.shares_vm() {
+                                crate::host_tso::share_memory(guest_context);
+                            }
                             snap::resume_at_syscall_exit(
                                 &self.process,
                                 self.thread().identity().pid,
@@ -1048,8 +1000,28 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 ExitTag::WriteFault => {
                     unreachable!("write faults are classified before guest events")
                 }
-                ExitTag::StateChange => continue,
-                _ => return Ok(LinuxRunState::Stopped(execution)),
+                ExitTag::StateChange => {}
+                _ if !trap_flag_single_step && !debug_single_step => {
+                    return Ok(LinuxRunState::Stopped(execution));
+                }
+                _ => {}
+            }
+            // Helpers above finish the current instruction. Deliver a step
+            // only after they have committed state and ruled out a fault.
+            if trap_flag_single_step {
+                execution.exit_record = ExitRecord::with_tag_rip(ExitTag::Trap, guest_context.rip);
+                execution.synchronous_fault = Some(SynchronousFault::with_cause(
+                    TrapVector::Db,
+                    ExceptionCause::DebugSingleStep,
+                    0,
+                ));
+                return Ok(LinuxRunState::Fault(execution));
+            }
+            if debug_single_step {
+                return Ok(LinuxRunState::Stopped(debug_step_execution(
+                    execution,
+                    guest_context.rip,
+                )));
             }
         }
     }
@@ -1144,56 +1116,41 @@ fn merge_cache_invalidation(
 fn execute_xstate(
     process: &LinuxProcess,
     guest_context: &mut GuestContext,
+    guest_mode: GuestMode,
     guest_addr: u64,
     write: bool,
     compact: bool,
-    helper: unsafe extern "C" fn(*mut GuestContext, u64),
-) -> Option<SynchronousFault> {
+) -> Option<(SynchronousFault, u64)> {
     if guest_addr & (XSAVE_AREA_ALIGNMENT - 1) != 0 {
-        return Some(SynchronousFault::exception(TrapVector::Gp));
+        return Some((SynchronousFault::exception(TrapVector::Gp), 0));
     }
 
     let area_size = xsave_area_size(guest_context);
     let read_ranges = if write {
-        xsave_read_ranges(compact)
+        StateReads::Fixed(xsave_read_ranges(compact))
     } else {
-        XstateByteRanges::single(0, area_size as usize)
+        StateReads::Xrstor(guest_mode)
     };
     let write_ranges = if write {
-        xsave_written_ranges(guest_context, compact)
+        xsave_written_ranges_in_mode(guest_context, compact, guest_mode)
     } else {
         XstateByteRanges::empty()
     };
     let access = process.with_guest_state_range(
         guest_addr,
         area_size,
-        write,
-        read_ranges.as_slice(),
-        write_ranges.as_slice(),
-        |host_addr| {
-            unsafe {
-                helper(guest_context, host_addr);
+        guest_context,
+        read_ranges,
+        write_ranges,
+        |guest_context, host_addr| unsafe {
+            if write {
+                save_extended_state(guest_context, host_addr, compact, guest_mode);
+            } else {
+                restore_extended_state(guest_context, host_addr, guest_mode);
             }
-            ((), !guest_context.runtime.fault.is_generated())
         },
     );
-    if let Err((error, fault_write)) = access {
-        let present = error == GuestMemoryAccessError::Protection;
-        let error_code = u16::from(present) | (u16::from(fault_write) << 1) | (1 << 2);
-        let cause = if present {
-            ExceptionCause::MemoryProtection
-        } else {
-            ExceptionCause::MemoryUnmapped
-        };
-        return Some(SynchronousFault::with_cause(
-            TrapVector::Pf,
-            cause,
-            error_code,
-        ));
-    }
-
-    let fault = mem::take(&mut guest_context.runtime.fault);
-    fault.is_generated().then_some(fault)
+    state_fault(guest_context, access)
 }
 
 fn execute_legacy_state(
@@ -1203,43 +1160,43 @@ fn execute_legacy_state(
     guest_addr: u64,
     write: bool,
     format: LegacyStateFormat,
-) -> Option<SynchronousFault> {
+) -> Option<(SynchronousFault, u64)> {
     if format == LegacyStateFormat::Fx && guest_addr & 15 != 0 {
-        return Some(SynchronousFault::exception(TrapVector::Gp));
+        return Some((SynchronousFault::exception(TrapVector::Gp), 0));
     }
 
     let xmm_count = match guest_mode {
         GuestMode::X86 => 8,
         GuestMode::X86_64 => 16,
     };
-    let read_ranges = if write {
-        XstateByteRanges::empty()
+    let ranges = legacy_state_written_ranges(format, xmm_count);
+    let (read_ranges, write_ranges) = if write {
+        (StateReads::Fixed(XstateByteRanges::empty()), ranges)
     } else {
-        XstateByteRanges::single(0, format.size() as usize)
-    };
-    let write_ranges = if write {
-        legacy_state_written_ranges(format, xmm_count)
-    } else {
-        XstateByteRanges::empty()
+        (StateReads::Fixed(ranges), XstateByteRanges::empty())
     };
     let access = process.with_guest_state_range(
         guest_addr,
         format.size(),
-        write,
-        read_ranges.as_slice(),
-        write_ranges.as_slice(),
-        |host_addr| {
-            unsafe {
-                if write {
-                    save_legacy_state(guest_context, host_addr, format, xmm_count);
-                } else {
-                    restore_legacy_state(guest_context, host_addr, format, xmm_count);
-                }
+        guest_context,
+        read_ranges,
+        write_ranges,
+        |guest_context, host_addr| unsafe {
+            if write {
+                save_legacy_state(guest_context, host_addr, format, xmm_count);
+            } else {
+                restore_legacy_state(guest_context, host_addr, format, xmm_count);
             }
-            ((), !guest_context.runtime.fault.is_generated())
         },
     );
-    if let Err((error, fault_write)) = access {
+    state_fault(guest_context, access)
+}
+
+fn state_fault(
+    guest_context: &mut GuestContext,
+    access: Result<(), (GuestMemoryAccessError, bool, u64)>,
+) -> Option<(SynchronousFault, u64)> {
+    if let Err((error, fault_write, addr)) = access {
         let present = error == GuestMemoryAccessError::Protection;
         let error_code = u16::from(present) | (u16::from(fault_write) << 1) | (1 << 2);
         let cause = if present {
@@ -1247,15 +1204,14 @@ fn execute_legacy_state(
         } else {
             ExceptionCause::MemoryUnmapped
         };
-        return Some(SynchronousFault::with_cause(
-            TrapVector::Pf,
-            cause,
-            error_code,
+        return Some((
+            SynchronousFault::with_cause(TrapVector::Pf, cause, error_code),
+            addr,
         ));
     }
 
     let fault = mem::take(&mut guest_context.runtime.fault);
-    fault.is_generated().then_some(fault)
+    fault.is_generated().then_some((fault, 0))
 }
 
 impl LinuxCloneChild {
@@ -1326,6 +1282,113 @@ mod tests {
         process: LinuxProcess,
     ) -> LinuxProcessRunner<'a, LinuxBackend> {
         LinuxProcessRunner::new(runtime.engine(), runtime.backend().as_ref(), process)
+    }
+
+    #[test]
+    fn single_step_completes_helpers_and_preserves_faults() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let process = LinuxProcess::new(GuestMode::X86_64);
+                let rip = process
+                    .map_anonymous(
+                        None,
+                        process.host_page_size(),
+                        MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                        None,
+                    )
+                    .unwrap_or_else(|err| panic!("map code: {err}"));
+                // CPUID, FXSAVE [RDI], NOP, HLT.
+                process
+                    .write_memory(rip, &[0x0f, 0xa2, 0x0f, 0xae, 0x07, 0x90, 0xf4])
+                    .unwrap_or_else(|err| panic!("write code: {err}"));
+                let data = process
+                    .map_anonymous(
+                        None,
+                        process.host_page_size(),
+                        MappingPerms::READ | MappingPerms::WRITE,
+                        None,
+                    )
+                    .unwrap_or_else(|err| panic!("map data: {err}"));
+                let runtime = test_runtime(process.clone());
+                let mut runner = test_runner(&runtime, process);
+                for tf in [false, true] {
+                    let mut guest = GuestContext::default();
+                    guest.rip = rip;
+                    guest.gpr[Gpr::Rdi.index()] = data;
+                    if tf {
+                        guest.set_rflags(0x302);
+                    }
+                    for expected in [rip + 2, rip + 5] {
+                        let state = runner
+                            .run_until_event_inner(&mut guest, !tf)
+                            .unwrap_or_else(|err| panic!("single step: {err:?}"));
+                        match state {
+                            LinuxRunState::Fault(result) if tf => assert_eq!(
+                                result.synchronous_fault.and_then(|f| f.trap_vector()),
+                                Some(TrapVector::Db)
+                            ),
+                            LinuxRunState::Stopped(result) if !tf => {
+                                assert_eq!(result.exit_record.exit_tag(), Some(ExitTag::Debug))
+                            }
+                            other => panic!("unexpected step: {other:?}"),
+                        }
+                        assert_eq!(guest.rip, expected);
+                    }
+                    guest.rip = rip + 2;
+                    guest.gpr[Gpr::Rdi.index()] = data + 1;
+                    let state = runner
+                        .run_until_event_inner(&mut guest, !tf)
+                        .unwrap_or_else(|err| panic!("step fault: {err:?}"));
+                    let LinuxRunState::Fault(result) = state else {
+                        panic!("expected #GP")
+                    };
+                    assert_eq!(
+                        result.synchronous_fault.and_then(|f| f.trap_vector()),
+                        Some(TrapVector::Gp)
+                    );
+                    assert_eq!(guest.rip, rip + 2);
+                }
+            })
+            .unwrap_or_else(|err| panic!("spawn: {err}"))
+            .join()
+            .unwrap_or_else(|err| std::panic::resume_unwind(err));
+    }
+
+    #[test]
+    fn clone_switches_both_tasks_before_sharing_the_vm() {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let rip = process
+            .map_anonymous(
+                None,
+                process.host_page_size(),
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map syscall: {err}"));
+        process
+            .write_memory(rip, &[0x0f, 0x05, 0xf4])
+            .unwrap_or_else(|err| panic!("write syscall: {err}"));
+        let runtime = test_runtime(process.clone());
+        let mut runner = test_runner(&runtime, process);
+        for (flags, private) in [(17, true), (0x4111, false), (0x10900, false)] {
+            let mut guest = GuestContext::default();
+            guest.backend.private_memory = true;
+            guest.rip = rip;
+            guest.gpr[Gpr::Rax.index()] = X64Sysno::clone.nr();
+            guest.gpr[Gpr::Rdi.index()] = flags;
+            let state = runner
+                .run_until_event(&mut guest)
+                .unwrap_or_else(|err| panic!("clone dispatch: {err:?}"));
+            let LinuxRunState::Clone { request, .. } = state else {
+                panic!("missing clone request: {state:?}");
+            };
+            let child = runner
+                .setup_clone_child(&guest, request)
+                .unwrap_or_else(|err| panic!("clone child: {err}"));
+            assert_eq!(guest.backend.private_memory, private);
+            assert_eq!(child.guest_context().backend.private_memory, private);
+        }
     }
 
     #[test]
@@ -1751,6 +1814,40 @@ mod tests {
     }
 
     #[test]
+    fn xrstor_only_reads_present_components_across_pages() {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let page = process.host_page_size();
+        let base = process
+            .map_anonymous(
+                None,
+                2 * page,
+                MappingPerms::READ | MappingPerms::WRITE,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map state: {err}"));
+        let addr = base + page - 576;
+        process
+            .protect(base + page, page, MappingPerms::empty())
+            .unwrap_or_else(|err| panic!("protect AVX area: {err}"));
+        let mut ctx = GuestContext::default();
+        ctx.backend.xcr0 = 7;
+        ctx.gpr[Gpr::Rax.index()] = 4;
+        ctx.set_ymm_hi_values([[1; 16]; 16]);
+        assert!(
+            execute_xstate(&process, &mut ctx, GuestMode::X86_64, addr, false, false).is_none()
+        );
+        assert_eq!(ctx.ymm_hi_values(), [[0; 16]; 16]);
+        process
+            .write_memory(addr + 512, &4u64.to_le_bytes())
+            .unwrap_or_else(|err| panic!("write header: {err}"));
+        let (fault, address) =
+            execute_xstate(&process, &mut ctx, GuestMode::X86_64, addr, false, false)
+                .unwrap_or_else(|| panic!("missing AVX fault"));
+        assert_eq!(fault.trap_vector(), Some(TrapVector::Pf));
+        assert_eq!(address, base + page);
+    }
+
+    #[test]
     fn cross_mapping_fxsave_and_xsave_preserve_unwritten_regions() {
         let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
             .unwrap_or_else(|err| panic!("process creation failed: {err}"));
@@ -1824,10 +1921,10 @@ mod tests {
         let xsave_fault = execute_xstate(
             &process,
             &mut ctx,
+            GuestMode::X86_64,
             xsave_addr,
             true,
             false,
-            cross86_xsave,
         );
         assert!(xsave_fault.is_none());
 
@@ -1858,7 +1955,9 @@ mod tests {
             true,
             LegacyStateFormat::Fx,
         );
-        let ro_fault = ro_fault.unwrap_or_else(|| panic!("expected write protection fault"));
+        let (ro_fault, addr) =
+            ro_fault.unwrap_or_else(|| panic!("expected write protection fault"));
+        assert_eq!(addr, page2);
         assert_eq!(ro_fault.trap_vector(), Some(TrapVector::Pf));
         assert_eq!(ro_fault.error_code, 0b111);
 
@@ -1873,7 +1972,8 @@ mod tests {
             false,
             LegacyStateFormat::Fx,
         );
-        let wo_fault = wo_fault.unwrap_or_else(|| panic!("expected read protection fault"));
+        let (wo_fault, addr) = wo_fault.unwrap_or_else(|| panic!("expected read protection fault"));
+        assert_eq!(addr, page2);
         assert_eq!(wo_fault.trap_vector(), Some(TrapVector::Pf));
         assert_eq!(wo_fault.error_code, 0b101);
     }

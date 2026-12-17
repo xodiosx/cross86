@@ -46,11 +46,9 @@ pub const O_RDONLY: i32 = 0;
 pub const O_CLOEXEC: i32 = 0o2000000;
 pub const POLLIN: i16 = 0x0001;
 pub const POLLPRI: i16 = 0x0002;
-pub const POLLOUT: i16 = 0x0004;
 pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
-pub const POLLRDHUP: i16 = 0x2000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SS_DISABLE: i32 = 2;
 pub const SS_AUTODISARM: i32 = 1 << 31;
@@ -101,6 +99,7 @@ pub const GUEST_X86_MINSIGSTKSZ: u64 = 2_048;
 pub const EIO: i32 = 5;
 pub const EBADF: i32 = 9;
 pub const EPERM: i32 = 1;
+pub const ESRCH: i32 = 3;
 pub const EINTR: i32 = 4;
 pub const ENOENT: i32 = 2;
 pub const EACCES: i32 = 13;
@@ -109,6 +108,7 @@ pub const ENOMEM: i32 = 12;
 pub const EEXIST: i32 = 17;
 pub const ENOTDIR: i32 = 20;
 pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
 pub const ENAMETOOLONG: i32 = 36;
 pub const ELOOP: i32 = 40;
 pub const ENOSYS: i32 = 38;
@@ -494,9 +494,17 @@ pub struct GuestX64YmmHiState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GuestX64XStateMagic2 {
-    pub pad: u32,
-    pub magic: u32,
+pub struct GuestX86Fsave {
+    pub control: u32,
+    pub status: u32,
+    pub tag: u32,
+    pub ip: u32,
+    pub cs: u32,
+    pub data: u32,
+    pub ds: u32,
+    pub st: [[u8; 10]; 8],
+    pub saved_status: u16,
+    pub magic: u16,
 }
 
 #[repr(C)]
@@ -505,7 +513,6 @@ pub struct GuestX64XState {
     pub fpstate: GuestX64LibcFpState,
     pub xstate_hdr: GuestX64XStateHeader,
     pub ymmh: GuestX64YmmHiState,
-    pub magic2: GuestX64XStateMagic2,
 }
 
 #[repr(C)]
@@ -1041,7 +1048,8 @@ const _: () = assert!(size_of::<GuestX64FpXSwBytes>() == 48);
 const _: () = assert!(size_of::<GuestX64LibcFpState>() == 512);
 const _: () = assert!(size_of::<GuestX64XStateHeader>() == 64);
 const _: () = assert!(size_of::<GuestX64YmmHiState>() == 256);
-const _: () = assert!(size_of::<GuestX64XState>() == 840);
+const _: () = assert!(size_of::<GuestX64XState>() == 832);
+const _: () = assert!(size_of::<GuestX86Fsave>() == 112);
 const _: () = assert!(size_of::<GuestSigInfo>() == 128);
 const _: () = assert!(size_of::<GuestRlimit64>() == 16);
 const _: () = assert!(size_of::<GuestTimespec>() == 16);

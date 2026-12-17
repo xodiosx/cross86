@@ -95,6 +95,10 @@ impl<S: MachineState> RecoveryReader<'_, S> {
 
     fn native_state(&self, saved_flags: Option<u8>, inverted: bool) -> Result<u32, RecoveryError> {
         let Some(register) = saved_flags else {
+            if self.hardware_apflg {
+                let pstate = self.machine.pstate().ok_or(RecoveryError::MissingPstate)?;
+                return Ok(apflg_flags(pstate, inverted));
+            }
             return self.pstate_flags(
                 crate::shared::abi::JIT_ABI.flags.pf,
                 crate::shared::abi::JIT_ABI.flags.af,
@@ -105,9 +109,12 @@ impl<S: MachineState> RecoveryReader<'_, S> {
             .machine
             .vector(register)
             .ok_or(RecoveryError::MissingVector(register))?;
+        let nzcv = u32::from_le_bytes(value[8..12].try_into().unwrap_or_else(|_| unreachable!()));
+        if self.hardware_apflg {
+            return Ok(apflg_flags(u64::from(nzcv), inverted));
+        }
         let pf = u32::from_le_bytes(value[0..4].try_into().unwrap_or_else(|_| unreachable!()));
         let af = u32::from_le_bytes(value[4..8].try_into().unwrap_or_else(|_| unreachable!()));
-        let nzcv = u32::from_le_bytes(value[8..12].try_into().unwrap_or_else(|_| unreachable!()));
         Ok(native_flags(
             u64::from(pf),
             u64::from(af),
@@ -305,6 +312,16 @@ fn native_flags(pf: u64, af: u64, nzcv: u64, inverted: bool) -> u32 {
     flag(CF, (nzcv & 0x2 != 0) ^ inverted)
         | flag(PF, (pf as u8).count_ones() & 1 == 0)
         | flag(AF, (af ^ pf) & 0x10 != 0)
+        | flag(ZF, nzcv & 0x4 != 0)
+        | flag(SF, nzcv & 0x8 != 0)
+        | flag(OF, nzcv & 0x1 != 0)
+}
+
+fn apflg_flags(pstate: u64, inverted: bool) -> u32 {
+    let nzcv = (pstate >> 28) & 0xf;
+    flag(CF, (nzcv & 0x2 != 0) ^ inverted)
+        | flag(PF, (pstate >> 26) & 1 != 0)
+        | flag(AF, (pstate >> 27) & 1 != 0)
         | flag(ZF, nzcv & 0x4 != 0)
         | flag(SF, nzcv & 0x8 != 0)
         | flag(OF, nzcv & 0x1 != 0)

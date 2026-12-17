@@ -30,12 +30,22 @@ impl LowerCtx<'_, '_, '_> {
             return Ok(());
         }
         let (dst, spill) = self.output(result)?;
-        let pf = self.emitter.config.flags().pf();
-        emit_move(self.writer(), Width::W32, dst, pf)?;
+        if self.emitter.config.features.has_apple_apflg() {
+            jit!(self.writer();
+                mrs X(dst.index()), S3_3_C4_C2_0;
+                ubfx W(dst.index()), W(dst.index()), #26, #1
+            )?;
+        } else {
+            let pf = self.emitter.config.flags().pf();
+            emit_move(self.writer(), Width::W32, dst, pf)?;
+        }
         self.finish(dst, spill)
     }
 
     pub(super) fn store_pf(&mut self, value: ValueId) -> Result<(), CompileError> {
+        if self.emitter.config.features.has_apple_apflg() {
+            return Ok(());
+        }
         let value = self.input(value, Width::W32)?;
         let pf = self.emitter.config.flags().pf();
         emit_move(self.writer(), Width::W32, pf, value)?;
@@ -44,12 +54,22 @@ impl LowerCtx<'_, '_, '_> {
 
     pub(super) fn load_af(&mut self, result: ValueId) -> Result<(), CompileError> {
         let (dst, spill) = self.output(result)?;
-        let af = self.emitter.config.flags().af();
-        emit_move(self.writer(), Width::W32, dst, af)?;
+        if self.emitter.config.features.has_apple_apflg() {
+            jit!(self.writer();
+                mrs X(dst.index()), S3_3_C4_C2_0;
+                ubfx W(dst.index()), W(dst.index()), #27, #1
+            )?;
+        } else {
+            let af = self.emitter.config.flags().af();
+            emit_move(self.writer(), Width::W32, dst, af)?;
+        }
         self.finish(dst, spill)
     }
 
     pub(super) fn store_af(&mut self, value: ValueId) -> Result<(), CompileError> {
+        if self.emitter.config.features.has_apple_apflg() {
+            return Ok(());
+        }
         let value = self.input(value, Width::W32)?;
         let af = self.emitter.config.flags().af();
         emit_move(self.writer(), Width::W32, af, value)?;
@@ -90,6 +110,39 @@ impl LowerCtx<'_, '_, '_> {
             Some(branch)
         };
         let value = self.input(value, Width::W32)?;
+        if self.emitter.config.features.has_apple_apflg()
+            && !mask.intersect(FlagMask::PF.union(FlagMask::AF)).is_empty()
+        {
+            let state = self.scratch.take()?;
+            let bit = self.scratch.take()?;
+            jit!(self.writer(); mrs X(state.index()), S3_3_C4_C2_0)?;
+            let fields = [
+                (FlagMask::SF, 7_i64, 31_i64, false),
+                (FlagMask::ZF, 6, 30, false),
+                (FlagMask::CF, 0, 29, true),
+                (FlagMask::OF, 11, 28, false),
+                (FlagMask::AF, 4, 27, false),
+                (FlagMask::PF, 2, 26, false),
+            ];
+            for (flag, source_bit, destination_bit, invert) in fields {
+                if !mask.contains(flag) {
+                    continue;
+                }
+                jit!(self.writer(); ubfx W(bit.index()), W(value.index()), #source_bit, #1)?;
+                if invert {
+                    jit!(self.writer(); eor W(bit.index()), W(bit.index()), #1)?;
+                }
+                jit!(self.writer(); bfi W(state.index()), W(bit.index()), #destination_bit, #1)?;
+            }
+            jit!(self.writer(); msr S3_3_C4_C2_0, X(state.index()))?;
+            if let Some(branch) = skip {
+                let done = self.writer().pos();
+                patch_relocation(self.writer(), branch, done, BranchRelocKind::Cbz19)?;
+            }
+            self.scratch.restore(checkpoint);
+            return Ok(());
+        }
+
         let flags = self.emitter.config.flags();
         let work = self.scratch.take()?;
         let nzcv = FlagMask::CF
@@ -344,18 +397,12 @@ impl LowerCtx<'_, '_, '_> {
             .features
             .contains(Aarch64Features::FLAGM)
         {
-            let checkpoint = self.scratch.checkpoint();
-            let saved = self.scratch.take()?;
-            jit!(self.writer(); mrs X(saved.index()), S3_3_C4_C2_0)?;
+            // ARMv8.4 SETF8/SETF16 update N, Z, and V while leaving C unchanged.
             match size {
                 IntegerSize::I8 => jit!(self.writer(); setf8 W(value.index()))?,
                 IntegerSize::I16 => jit!(self.writer(); setf16 W(value.index()))?,
                 IntegerSize::I32 | IntegerSize::I64 => unreachable!(),
             }
-            self.emitter
-                .writer
-                .emit_word(enc::rmif(saved.index().into(), 28, 0b0010))?;
-            self.scratch.restore(checkpoint);
             return Ok(());
         }
 

@@ -1,7 +1,7 @@
 use super::fd::FdSyscalls;
 use super::fs::FileSyscalls;
 use super::io::IoSyscalls;
-use super::memory::MemorySyscalls;
+use super::memory::{MemorySyscalls, MmapArgs};
 use super::net::NetworkSyscalls;
 use super::numbers::X64Sysno;
 use super::path::PathSyscalls;
@@ -386,11 +386,18 @@ impl LinuxSyscallDispatcher {
 
             // --- memory ---
             brk => result => self.handle_brk(args.rdi),
-            mmap => result => self.handle_mmap(args.rdi, args.rsi, args.rdx, args.r10, args.r8 as i32 as i64, args.r9),
-            munmap => result => self.handle_munmap(args.rdi, args.rsi),
-            mprotect => result => self.handle_mprotect(args.rdi, args.rsi, args.rdx),
-            pkey_mprotect => result => self.handle_mprotect(args.rdi, args.rsi, args.rdx),
-            mremap => result => self.handle_mremap(args.rdi, args.rsi, args.rdx, args.r10, ((args.r10 & 0x2) != 0).then_some(args.r8)),
+            mmap => result => self.handle_mmap(guest, MmapArgs {
+                addr: args.rdi,
+                len: args.rsi,
+                prot: args.rdx,
+                flags: args.r10,
+                fd: args.r8_i32(),
+                offset: args.r9,
+            }),
+            munmap => result => self.handle_munmap(guest, args.rdi, args.rsi),
+            mprotect => result => self.handle_mprotect(guest, args.rdi, args.rsi, args.rdx),
+            pkey_mprotect => result => self.handle_mprotect(guest, args.rdi, args.rsi, args.rdx),
+            mremap => result => self.handle_mremap(guest, args.rdi, args.rsi, args.rdx, args.r10, ((args.r10 & 0x2) != 0).then_some(args.r8)),
             msync => result => self.handle_msync(args.rdi, args.rsi, args.rdx_i32()),
             mincore => result => self.handle_mincore(args.rdi, args.rsi, args.rdx),
             madvise => result => self.handle_madvise(args.rdi, args.rsi, args.rdx_i32()),
@@ -401,7 +408,10 @@ impl LinuxSyscallDispatcher {
             set_mempolicy => result => self.handle_set_mempolicy(args.rdi_i32(), args.rsi, args.rdx),
             get_mempolicy => result => self.handle_get_mempolicy(args.rdi, args.rsi, args.rdx, args.r10, args.r8),
             shmget => result => self.handle_shmget(args.rdi_i32(), args.rsi, args.rdx_i32()),
-            shmat => result => self.handle_shmat(args.rdi_i32(), args.rsi, args.rdx_i32()),
+            shmat => result => {
+                crate::host_tso::share_memory(guest);
+                self.handle_shmat(args.rdi_i32(), args.rsi, args.rdx_i32())
+            },
             shmctl => result => self.handle_shmctl(args.rdi_i32(), args.rsi_i32(), args.rdx),
             shmdt => result => self.handle_shmdt(args.rdi),
 
@@ -573,7 +583,10 @@ impl LinuxSyscallDispatcher {
             lremovexattr => result => self.handle_lremovexattr(args.rdi, args.rsi),
             fremovexattr => result => self.handle_fremovexattr(args.rdi_i32(), args.rsi),
             set_thread_area => result => Err::<u64, _>(ERRNO_ENOSYS),
-            io_setup => result => hostcalls::io_setup(args.rdi, args.rsi),
+            io_setup => result => {
+                crate::host_tso::share_memory(guest);
+                hostcalls::io_setup(args.rdi, args.rsi)
+            },
             io_destroy => result => hostcalls::io_destroy(args.rdi),
             io_getevents => result => hostcalls::io_getevents(args.rdi, args.rsi, args.rdx, args.r10, args.r8),
             io_submit => result => hostcalls::io_submit(args.rdi, args.rsi, args.rdx),
@@ -610,7 +623,10 @@ impl LinuxSyscallDispatcher {
             renameat => result => self.handle_renameat(args.rdi_i32(), args.rsi, args.rdx_i32(), args.r10),
             splice => result => hostcalls::splice(args.rdi, args.rsi, args.rdx, args.r10, args.r8, args.r9),
             tee => result => hostcalls::tee(args.rdi, args.rsi, args.rdx, args.r10),
-            vmsplice => result => hostcalls::vmsplice(args.rdi, args.rsi, args.rdx, args.r10),
+            vmsplice => result => {
+                crate::host_tso::share_memory(guest);
+                hostcalls::vmsplice(args.rdi, args.rsi, args.rdx, args.r10)
+            },
             move_pages => result => hostcalls::move_pages(args.rdi, args.rsi, args.rdx, args.r10, args.r8, args.r9),
             perf_event_open => result => Err::<u64, _>(abi::EACCES),
             fanotify_init => result => hostcalls::fanotify_init(args.rdi, args.rsi),

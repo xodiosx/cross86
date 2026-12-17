@@ -944,6 +944,8 @@ fn nzcv_interval(
         let reads_nzcv = matches!(
             instruction.opcode(),
             Opcode::LoadNzcv
+                | Opcode::LoadPf
+                | Opcode::LoadAf
                 | Opcode::NzcvSelect
                 | Opcode::SelectNzcv
                 | Opcode::ConditionalIncrement

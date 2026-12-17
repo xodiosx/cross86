@@ -42,6 +42,10 @@ const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_ZF: u64 = 1 << 6;
 const RFLAGS_SF: u64 = 1 << 7;
 const RFLAGS_OF: u64 = 1 << 11;
+/// FEAT_AFP control bits in FPCR: FIZ (bit 0), AH (bit 1), NEP (bit 2).
+/// Cleared when leaving JIT execution for native exception/suspend handlers so
+/// host ARM64EC code always runs under standard IEEE-754 FPCR semantics.
+const FPCR_AFP_MASK: u32 = 0x7;
 
 #[repr(C)]
 struct ExceptionPointers {
@@ -388,6 +392,7 @@ pub(super) unsafe fn set_guest_exception_context(
     }
     crate::eflags_sideband::publish_exception_eflags(handler_eflags);
     state.context.rflags_system &= !RFLAGS_TF;
+    native.fpcr &= !FPCR_AFP_MASK;
     native.sp = frame_address;
     native.pc = dispatcher as u64;
     true
@@ -480,8 +485,67 @@ pub(super) fn write_guest_context(
         | ((rflags & RFLAGS_CF != 0) as u32) << 29
         | ((rflags & RFLAGS_ZF != 0) as u32) << 30
         | ((rflags & RFLAGS_SF != 0) as u32) << 31;
-    native.fpcr = fpcr;
-    native.fpsr = fpsr;
+    let (encoded_fpcr, encoded_fpsr) = mxcsr_to_arm64_fpcsr(guest.mxcsr);
+    let _ = (fpcr, fpsr);
+    native.fpcr = encoded_fpcr;
+    native.fpsr = encoded_fpsr;
+}
+
+/// Encodes x86-64 `MXCSR` into the ARM64EC `CONTEXT.{Fpcr, Fpsr}` bit layout
+/// expected by Windows and Wine's `fpcsr_to_mxcsr` (mapping `MXCSR.DAZ` to
+/// `FPCR[19]` and keeping `FPCR[2:0]` AFP control bits cleared).
+const fn mxcsr_to_arm64_fpcsr(mxcsr: u32) -> (u32, u32) {
+    let mut fpcr = 0_u32;
+    let mut fpsr = 0_u32;
+    if mxcsr & 0x0001 != 0 {
+        fpsr |= 0x0001;
+    }
+    if mxcsr & 0x0002 != 0 {
+        fpsr |= 0x0080;
+    }
+    if mxcsr & 0x0004 != 0 {
+        fpsr |= 0x0002;
+    }
+    if mxcsr & 0x0008 != 0 {
+        fpsr |= 0x0004;
+    }
+    if mxcsr & 0x0010 != 0 {
+        fpsr |= 0x0008;
+    }
+    if mxcsr & 0x0020 != 0 {
+        fpsr |= 0x0010;
+    }
+    if mxcsr & 0x0040 != 0 {
+        fpcr |= 0x0008_0000;
+    }
+    if mxcsr & 0x0080 == 0 {
+        fpcr |= 0x0000_0100;
+    }
+    if mxcsr & 0x0100 == 0 {
+        fpcr |= 0x0000_8000;
+    }
+    if mxcsr & 0x0200 == 0 {
+        fpcr |= 0x0000_0200;
+    }
+    if mxcsr & 0x0400 == 0 {
+        fpcr |= 0x0000_0400;
+    }
+    if mxcsr & 0x0800 == 0 {
+        fpcr |= 0x0000_0800;
+    }
+    if mxcsr & 0x1000 == 0 {
+        fpcr |= 0x0000_1000;
+    }
+    if mxcsr & 0x2000 != 0 {
+        fpcr |= 0x0080_0000;
+    }
+    if mxcsr & 0x4000 != 0 {
+        fpcr |= 0x0040_0000;
+    }
+    if mxcsr & 0x8000 != 0 {
+        fpcr |= 0x0100_0000;
+    }
+    (fpcr, fpsr)
 }
 
 fn pack_x87(native: &mut Arm64Context, guest: &GuestContext) {

@@ -773,6 +773,7 @@ mod tests {
                 x87_precision_guard: None,
                 x87_fast_stack: false,
                 x87_fast_stack_ext80: false,
+                hardware_apflg: false,
             },
             &blocks,
         )

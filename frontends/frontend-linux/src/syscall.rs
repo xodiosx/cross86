@@ -20,11 +20,12 @@ mod x86;
 mod xattr;
 
 use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
-use core::ffi::{c_char, c_void};
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 use core::slice;
@@ -295,6 +296,7 @@ const X64_IOCTL_SIOCGSKNS: u64 = 0x894C;
 const X64_IOCTL_SIOCGIFMAP: u64 = 0x8970;
 const X64_IOCTL_SIOCSIFMAP: u64 = 0x8971;
 
+const ERRNO_E2BIG: i32 = 7;
 const ERRNO_EBADF: i32 = crate::abi::EBADF;
 const ERRNO_EFAULT: i32 = 14;
 const ERRNO_EINVAL: i32 = 22;
@@ -304,7 +306,7 @@ const ERRNO_ENOMEM: i32 = 12;
 const ERRNO_ENOSYS: i32 = 38;
 const ERRNO_EOPNOTSUPP: i32 = 95;
 const ERRNO_EPERM: i32 = crate::abi::EPERM;
-const ERRNO_ESRCH: i32 = 3;
+const ERRNO_ESRCH: i32 = abi::ESRCH;
 const GUEST_CAPABILITY_DATA_MAX: usize = 2;
 
 #[derive(Clone, Copy)]
@@ -370,6 +372,7 @@ pub(crate) enum CacheInvalidation {
 pub struct LinuxSyscallDispatcher {
     process: LinuxProcess,
     cache_invalidation: Cell<CacheInvalidation>,
+    vfork_exec: Option<Box<RefCell<Option<ExecArguments>>>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -452,6 +455,7 @@ impl LinuxSyscallDispatcher {
         Self {
             process,
             cache_invalidation: Cell::new(CacheInvalidation::Clean),
+            vfork_exec: None,
         }
     }
 
@@ -1348,13 +1352,8 @@ impl LinuxSyscallDispatcher {
                     unsafe {
                         *status = rewritten_wait_status(&self.process, waited as u64, raw_status);
                     }
-                    if should_release_tracee_exit(
-                        &self.process,
-                        waiter_pid,
-                        waited as u64,
-                        raw_status,
-                    ) {
-                        snap::mark_detached(&self.process, waited as u64);
+                    if libc::WIFEXITED(raw_status) || libc::WIFSIGNALED(raw_status) {
+                        self.reap_child(waited as u64, waiter_pid);
                     }
                     return Ok(waited);
                 }
@@ -1375,14 +1374,34 @@ impl LinuxSyscallDispatcher {
             hostcalls::waitid(idtype, id, host_info.as_mut_ptr(), options, rusage)
         })?;
 
+        // SAFETY: waitid succeeded and the buffer was zeroed for WNOHANG.
+        let guest_info = self.waitid_result(unsafe { host_info.assume_init() }, options);
         if info_addr != 0 {
-            let guest_info = guest_siginfo_from_host(unsafe {
-                // SAFETY: waitid succeeded and filled siginfo_t.
-                host_info.assume_init()
-            });
             write_guest_pod(&self.process, info_addr, &guest_info)?;
         }
         Ok(0)
+    }
+
+    fn waitid_result(&self, info: libc::siginfo_t, options: i32) -> GuestSigInfo {
+        const WNOWAIT: i32 = 0x0100_0000;
+        const CLD_EXITED: u32 = 1;
+        const CLD_KILLED: u32 = 2;
+        const CLD_DUMPED: u32 = 3;
+        let guest = guest_siginfo_from_host(info);
+        if options & WNOWAIT == 0
+            && guest.si_signo == abi::SIGCHLD as u32
+            && matches!(guest.si_code, CLD_EXITED | CLD_KILLED | CLD_DUMPED)
+        {
+            self.reap_child(u64::from(guest.pad[0]), hostcalls::getpid());
+        }
+        guest
+    }
+
+    fn reap_child(&self, pid: u64, waiter: u64) {
+        if snap::tracer_pid(&self.process, pid) == Some(waiter) {
+            snap::mark_detached(&self.process, pid);
+        }
+        snap::reap_process(&self.process, pid);
     }
 
     fn handle_futex(
@@ -1689,7 +1708,7 @@ impl LinuxSyscallDispatcher {
             sa_flags,
             sa_restorer: 0,
             sa_mask: HostKernelSigSet {
-                sig: [guest_action.mask.value],
+                sig: [signal::host_signal_mask(guest_action.mask.value)],
             },
         };
         hostcalls::rt_sigaction(signal, Some(&host_action), None)
@@ -2186,9 +2205,14 @@ impl LinuxSyscallDispatcher {
         resume_rip: u64,
     ) -> Result<LinuxCloneRequest, i32> {
         let args = self.read_clone3_args(args_addr, args_size)?;
+        args.validate()?;
         Ok(LinuxCloneRequest::from_clone3_args(
             args, tls_mode, resume_rip,
         ))
+    }
+
+    pub(crate) fn prepare_vfork(&mut self) {
+        self.vfork_exec = Some(Box::default());
     }
 
     fn handle_execve(
@@ -2220,7 +2244,7 @@ impl LinuxSyscallDispatcher {
         let raw_path = read_guest_c_string(&self.process, path_addr)?;
         let guest_argv = guest_c_string_array(&self.process, argv_addr, pointers)?;
         let guest_envp = guest_c_string_array(&self.process, envp_addr, pointers)?;
-        match exec::resolve_guest_exec_request(
+        let (mut args, preserved_fd) = match exec::resolve_guest_exec_request(
             &self.process,
             dirfd,
             raw_path,
@@ -2228,7 +2252,7 @@ impl LinuxSyscallDispatcher {
             guest_argv,
             &guest_envp,
         )? {
-            exec::ExecPlan::ReenterLoader(request) => {
+            exec::ExecPlan::ReenterLoader(mut request) => {
                 let mut loader_env = self.process.loader_env();
                 if let Some(debug_env) = exec::child_debug_env(&loader_env, &request) {
                     loader_env.push(debug_env);
@@ -2237,7 +2261,7 @@ impl LinuxSyscallDispatcher {
                     CString::new(request.load_path.clone()).map_err(|_| ERRNO_EINVAL)?;
                 let loader_path =
                     CString::new(b"/proc/self/exe".as_slice()).map_err(|_| ERRNO_EINVAL)?;
-                let mut loader_argv = bytes_to_c_strings(request.argv.clone())?;
+                let mut loader_argv = bytes_to_c_strings(core::mem::take(&mut request.argv))?;
                 if loader_argv.is_empty() {
                     loader_argv.push(CString::new(Vec::<u8>::new()).map_err(|_| ERRNO_EINVAL)?);
                 }
@@ -2258,37 +2282,36 @@ impl LinuxSyscallDispatcher {
                     let _ = snap::set_regs(&self.process, hostcalls::getpid(), &exec_regs);
                 }
 
-                let argv = c_string_ptrs(&loader_argv);
-                let envp = c_string_ptrs(&loader_envp);
-                match hostcalls::execveat(
-                    crate::abi::AT_FDCWD,
-                    &loader_path,
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    0,
-                ) {
-                    Ok(()) => hostcalls::exit_group(127),
-                    Err(errno) => Err(errno),
-                }
+                (
+                    ExecArguments::new(abi::AT_FDCWD, loader_path, loader_argv, loader_envp, 0),
+                    request.preserved_fd.take(),
+                )
             }
             exec::ExecPlan::Native(request) => {
                 let argv = bytes_to_c_strings(request.argv)?;
-                let loader_env = self.process.loader_env();
-                let envp = bytes_to_c_strings(compose_exec_env(&loader_env, &guest_envp))?;
-                let argv = c_string_ptrs(&argv);
-                let envp = c_string_ptrs(&envp);
-                match hostcalls::execveat(
-                    request.dirfd,
-                    &request.path,
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    request.flags,
-                ) {
-                    Ok(()) => hostcalls::exit_group(127),
-                    Err(errno) => Err(errno),
-                }
+                let envp =
+                    bytes_to_c_strings(compose_exec_env(&self.process.loader_env(), &guest_envp))?;
+                (
+                    ExecArguments::new(request.dirfd, request.path, argv, envp, request.flags),
+                    None,
+                )
             }
+        };
+        drop(guest_envp);
+        let result = if let Some(storage) = &self.vfork_exec {
+            // Exec replaces the child's stack. Keep the buffers with the runner
+            // that the parent reclaims once the child has left this VM.
+            let mut slot = storage.borrow_mut();
+            let result = slot.insert(args).execute(true);
+            *slot = None;
+            result
+        } else {
+            args.execute(false)
+        };
+        if let Some(fd) = preserved_fd {
+            hostcalls::close_quietly(fd);
         }
+        result
     }
 
     fn handle_sigaltstack(
@@ -2343,13 +2366,30 @@ impl LinuxSyscallDispatcher {
     }
 
     fn read_clone3_args(&self, args_addr: u64, args_size: u64) -> Result<GuestClone3Args, i32> {
+        if args_size < GuestClone3Args::MIN_SIZE {
+            return Err(ERRNO_EINVAL);
+        }
+        if args_size > self.process.host_page_size() {
+            return Err(ERRNO_E2BIG);
+        }
         if args_addr == 0 {
             return Err(ERRNO_EFAULT);
         }
-
-        let args_size = guest_len_usize(args_size)?;
-        if args_size == 0 {
-            return Err(ERRNO_EINVAL);
+        let args_size = args_size as usize;
+        if args_size > size_of::<GuestClone3Args>() {
+            let mut tail = [0u8; 256];
+            let mut offset = size_of::<GuestClone3Args>();
+            while offset < args_size {
+                let addr = args_addr.checked_add(offset as u64).ok_or(ERRNO_EFAULT)?;
+                let len = tail.len().min(args_size - offset);
+                self.process
+                    .read_memory(addr, &mut tail[..len])
+                    .map_err(|_| ERRNO_EFAULT)?;
+                if tail[..len].iter().any(|&byte| byte != 0) {
+                    return Err(ERRNO_E2BIG);
+                }
+                offset += len;
+            }
         }
 
         let mut args = GuestClone3Args::default();
@@ -3468,11 +3508,48 @@ fn guest_exec_path_override_env(path: &[u8]) -> Result<CString, i32> {
     CString::new(value).map_err(|_| ERRNO_EINVAL)
 }
 
-fn c_string_ptrs(values: &[CString]) -> Vec<*const c_char> {
-    let mut ptrs = Vec::with_capacity(values.len() + 1);
-    ptrs.extend(values.iter().map(|value| value.as_ptr()));
-    ptrs.push(ptr::null());
-    ptrs
+#[derive(Clone, Debug)]
+struct ExecArguments {
+    dirfd: i32,
+    path: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+    flags: i32,
+    pointers: Vec<usize>,
+}
+
+impl ExecArguments {
+    fn new(dirfd: i32, path: CString, argv: Vec<CString>, envp: Vec<CString>, flags: i32) -> Self {
+        let pointers = Vec::with_capacity(argv.len() + envp.len() + 2);
+        Self {
+            dirfd,
+            path,
+            argv,
+            envp,
+            flags,
+            pointers,
+        }
+    }
+
+    fn execute(&mut self, vfork: bool) -> Result<u64, i32> {
+        self.pointers.clear();
+        for strings in [&self.argv, &self.envp] {
+            self.pointers
+                .extend(strings.iter().map(|s| s.as_ptr() as usize));
+            self.pointers.push(0);
+        }
+        if vfork {
+            crate::allocator::release_thread_cache();
+        }
+        hostcalls::execveat(
+            self.dirfd,
+            &self.path,
+            self.pointers.as_ptr().cast(),
+            self.pointers[self.argv.len() + 1..].as_ptr().cast(),
+            self.flags,
+        )?;
+        hostcalls::exit_group(127)
+    }
 }
 
 fn read_guest_c_string(process: &LinuxProcess, guest_addr: u64) -> Result<Vec<u8>, i32> {
@@ -4006,15 +4083,5 @@ fn should_defer_wait_exit_status(
     status: i32,
 ) -> bool {
     should_hide_wait_status(process, waiter_pid, waited_pid)
-        && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
-}
-
-fn should_release_tracee_exit(
-    process: &LinuxProcess,
-    waiter_pid: u64,
-    waited_pid: u64,
-    status: i32,
-) -> bool {
-    snap::tracer_pid(process, waited_pid).is_some_and(|tracer_pid| tracer_pid == waiter_pid)
         && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
 }

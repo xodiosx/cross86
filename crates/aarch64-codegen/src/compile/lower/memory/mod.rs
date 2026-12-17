@@ -2008,12 +2008,22 @@ impl LowerCtx<'_, '_, '_> {
     pub(super) fn fence(&mut self) -> Result<(), CompileError> {
         let kind =
             FenceKind::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        let option = match kind {
-            FenceKind::Load => 0x9,
-            FenceKind::Store => 0xa,
-            FenceKind::Full => 0xb,
-        };
-        jit!(self.writer(); dmb #option)?;
+        let hardware_tso = self
+            .emitter
+            .config
+            .features
+            .contains(Aarch64Features::HARDWARE_TSO);
+        match kind {
+            // Under hardware TSO (Apple ACTLR_EL1[1]), ordinary loads are already
+            // hardware-ordered; LFENCE still needs execution/RDTSC serialization via ISB.
+            FenceKind::Load if hardware_tso => self.writer().emit_word(enc::isb())?,
+            FenceKind::Load => jit!(self.writer(); dmb 0x9_i64)?,
+            // cross86 emits STNP for CachePolicy::NonTemporal stores, so SFENCE
+            // retains DMB ISHST even under hardware TSO.
+            FenceKind::Store => jit!(self.writer(); dmb 0xa_i64)?,
+            // x86-TSO permits Store->Load reordering, so MFENCE always emits DMB ISH.
+            FenceKind::Full => jit!(self.writer(); dmb 0xb_i64)?,
+        }
         Ok(())
     }
 

@@ -373,6 +373,46 @@ mod tests {
     }
 
     #[test]
+    fn guarded_region_supports_64k_host_page_granularity() {
+        let region_4k = GuardedCallRetStackRegion::new(4096).expect("4K page size");
+        let region_64k = GuardedCallRetStackRegion::new(65536).expect("64K guard granularity");
+        let layout = region_64k.layout(0x10_0000).expect("valid layout");
+
+        assert_eq!(region_64k.writable_len(), region_4k.writable_len());
+        assert_eq!(region_64k.writable_len(), 65536);
+        assert_eq!(region_64k.allocation_len(), 65536 * 3);
+        assert_eq!(layout.guard_start, 0x10_0000);
+        assert_eq!(layout.base, 0x11_0000);
+        assert_eq!(
+            layout.end + 16,
+            layout.base + region_64k.writable_len() as u64
+        );
+
+        let mut runtime = RuntimeState {
+            callret_stack_ptr: layout.base,
+            callret_stack_base: layout.base,
+            callret_stack_guard_start: layout.guard_start,
+            callret_stack_end: layout.end,
+            ..RuntimeState::default()
+        };
+
+        assert_eq!(
+            recover_callret_guard_fault(&mut runtime, layout.base - 16),
+            Some(layout.end)
+        );
+        assert_eq!(runtime.callret_stack_ptr, layout.end);
+        assert_eq!(
+            recover_callret_guard_fault(&mut runtime, layout.guard_start),
+            Some(layout.end)
+        );
+        assert_eq!(
+            recover_callret_guard_fault(&mut runtime, layout.guard_start - 16),
+            None
+        );
+        assert_eq!(recover_callret_guard_fault(&mut runtime, layout.base), None);
+    }
+
+    #[test]
     fn guard_recovery_resets_published_runtime_pointer() {
         let mut runtime = RuntimeState {
             callret_stack_ptr: 0x2000,

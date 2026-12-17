@@ -9,7 +9,13 @@ use runtime::context::GuestContext;
 
 use crate::ntdll;
 
-const PAGE_SIZE: usize = 4096;
+// Windows reserves virtual memory at 64 KiB allocation granularity, while
+// hosts such as Apple Silicon macOS (16 KiB) and 64 KiB ARM64 Linux back
+// allocations with hardware pages larger than 4 KiB. Using 64 KiB for the
+// guard granularity keeps the guard regions on distinct hardware pages from the
+// committed stack across 4 KiB, 16 KiB, and 64 KiB hosts without increasing
+// committed memory (the 4,095-entry stack + 1 sentinel is 64 KiB).
+const GUARD_GRANULARITY: usize = 65536;
 
 #[derive(Debug)]
 struct GuardedCallRetStack {
@@ -26,8 +32,8 @@ unsafe impl Sync for GuardedCallRetStack {}
 
 impl GuardedCallRetStack {
     fn new() -> Self {
-        let region = GuardedCallRetStackRegion::new(PAGE_SIZE)
-            .unwrap_or_else(|| panic!("invalid call/return stack page size"));
+        let region = GuardedCallRetStackRegion::new(GUARD_GRANULARITY)
+            .unwrap_or_else(|| panic!("invalid call/return stack guard granularity"));
         let usable_len = region.writable_len();
         let allocation_len = region.allocation_len();
         let allocation = ntdll::reserve(allocation_len)
@@ -96,9 +102,12 @@ pub(crate) fn recover_guard_fault(
 
 #[cfg(test)]
 mod tests {
+    use runtime::callret::{
+        CALLRET_STACK_ENTRIES, CALLRET_STACK_ENTRY_SIZE, GuardedCallRetStackRegion,
+    };
     use runtime::context::GuestContext;
 
-    use super::recover_guard_fault;
+    use super::{GUARD_GRANULARITY, recover_guard_fault};
 
     #[test]
     fn lower_guard_fault_resets_the_live_stack_pointer() {
@@ -113,5 +122,56 @@ mod tests {
         assert_eq!(callret_sp, 0x4000);
         assert_eq!(guest.runtime.callret_stack_ptr, 0x4000);
         assert!(!recover_guard_fault(&mut guest, &mut callret_sp, 0x2000));
+    }
+
+    #[test]
+    fn guarded_region_uses_64k_guard_granularity() {
+        assert_eq!(GUARD_GRANULARITY, 65536);
+        let Some(region) = GuardedCallRetStackRegion::new(GUARD_GRANULARITY) else {
+            panic!("valid guard granularity");
+        };
+        assert_eq!(region.writable_len(), 65536);
+        assert_eq!(region.allocation_len(), 65536 * 3);
+
+        let allocation_base = 0x10_0000;
+        let Some(layout) = region.layout(allocation_base) else {
+            panic!("valid layout");
+        };
+        assert_eq!(layout.guard_start, 0x10_0000);
+        assert_eq!(layout.base, 0x11_0000);
+        assert_eq!(
+            layout.end,
+            layout.base + (CALLRET_STACK_ENTRIES * CALLRET_STACK_ENTRY_SIZE) as u64
+        );
+        assert_eq!(layout.base - layout.guard_start, 65536);
+
+        let mut guest = GuestContext::default();
+        guest.runtime.callret_stack_guard_start = layout.guard_start;
+        guest.runtime.callret_stack_base = layout.base;
+        guest.runtime.callret_stack_end = layout.end;
+        guest.runtime.callret_stack_ptr = layout.base;
+        let mut callret_sp = layout.base;
+
+        assert!(recover_guard_fault(
+            &mut guest,
+            &mut callret_sp,
+            layout.base - 16
+        ));
+        assert_eq!(callret_sp, layout.end);
+        assert!(recover_guard_fault(
+            &mut guest,
+            &mut callret_sp,
+            layout.guard_start
+        ));
+        assert!(!recover_guard_fault(
+            &mut guest,
+            &mut callret_sp,
+            layout.guard_start - 16
+        ));
+        assert!(!recover_guard_fault(
+            &mut guest,
+            &mut callret_sp,
+            layout.base
+        ));
     }
 }

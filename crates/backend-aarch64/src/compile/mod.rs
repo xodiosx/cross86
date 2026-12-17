@@ -29,6 +29,7 @@ use self::return_templates::{
 use crate::api::{CompileObserver, CompileRecord, CompileTiming};
 
 pub(crate) const X87_REDUCED_PRECISION_CONTEXT: u64 = 1;
+pub(crate) const PRIVATE_MEMORY_CONTEXT: u64 = 1 << 1;
 
 pub struct BlockCompiler<'ctx> {
     context: &'ctx BackendContext,
@@ -118,8 +119,8 @@ impl<'ctx> BlockCompiler<'ctx> {
                 }
                 decoded.fill_memory_orders(
                     source,
-                    self.memory_order(),
-                    self.vector_memory_order(),
+                    self.memory_order(context),
+                    self.vector_memory_order(context),
                     self.volatile_memory_order(),
                     &mut buffers.instruction_memory_orders,
                     &mut buffers.instruction_ips,
@@ -169,10 +170,15 @@ impl<'ctx> BlockCompiler<'ctx> {
             if address_mode == AddressMode::Compact {
                 aarch64_ir::reuse_guest_addresses(&mut ir);
             }
-            aarch64_ir::optimize_pooled(
+            aarch64_ir::optimize_pooled_with_apflg(
                 &mut ir,
                 &buffers.ir,
                 self.context.translation_options().semantics.precise_faults,
+                self.context.host_features().contains(
+                    crate::HostFeatures::APPLE_APFLG
+                        | crate::HostFeatures::FLAGM
+                        | crate::HostFeatures::FLAGM2,
+                ),
             );
             let optimized_at = read_counter(timed);
             let guard = self.entry_guard(request, &decoded)?;
@@ -376,8 +382,8 @@ impl<'ctx> BlockCompiler<'ctx> {
     ) -> Result<(SuperBlock, x86_lifter::LiftTiming), BackendError> {
         decoded.fill_memory_orders(
             source,
-            self.memory_order(),
-            self.vector_memory_order(),
+            self.memory_order(context),
+            self.vector_memory_order(context),
             self.volatile_memory_order(),
             &mut buffers.instruction_memory_orders,
             &mut buffers.instruction_ips,
@@ -399,7 +405,7 @@ impl<'ctx> BlockCompiler<'ctx> {
         x86_lifter::lift_pooled_timed(
             guest_mode(request.guest_mode),
             x86_lifter::LiftOptions {
-                memory_order: self.memory_order(),
+                memory_order: self.memory_order(context),
                 relax_stack_memory: options.semantics.relaxes_stack_memory(),
                 processor_id: options.tsc.aux,
                 precise_faults: options.semantics.precise_faults,
@@ -416,6 +422,11 @@ impl<'ctx> BlockCompiler<'ctx> {
                 x87_precision_guard: dynamic_x87.then_some(!reduced_x87),
                 x87_fast_stack,
                 x87_fast_stack_ext80,
+                hardware_apflg: self.context.host_features().contains(
+                    crate::HostFeatures::APPLE_APFLG
+                        | crate::HostFeatures::FLAGM
+                        | crate::HostFeatures::FLAGM2,
+                ),
             },
             blocks.as_slice(),
             &buffers.ir,
@@ -486,8 +497,12 @@ impl<'ctx> BlockCompiler<'ctx> {
         } else {
             options.x87_precision
         };
+        let mut features = self.context.host_features();
+        if options.use_hardware_tso {
+            features |= crate::HostFeatures::HARDWARE_TSO;
+        }
         RuntimeAbi::compile_config(
-            self.context.host_features(),
+            features,
             x87_precision,
             options.runtime_capabilities.interrupt_polling,
             options.runtime_capabilities.callret_guard_pages,
@@ -500,6 +515,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 && !options.semantics.precise_faults,
         )
         .with_precise_fault_flags(options.semantics.precise_faults)
+        .with_simd_denormal_exceptions(options.simd_denormal_exceptions)
         .with_dynamic_unaligned_tso_patches(
             options.runtime_capabilities.dynamic_unaligned_tso_patches,
         )
@@ -516,18 +532,21 @@ impl<'ctx> BlockCompiler<'ctx> {
     }
 
     #[inline]
-    fn memory_order(&self) -> aarch64_ir::MemoryOrder {
+    fn memory_order(&self, context: TranslationContext) -> aarch64_ir::MemoryOrder {
         match self.context.translation_options().tso_mode {
             TsoMode::Barriered => aarch64_ir::MemoryOrder::Barriered,
+            TsoMode::AcqRel if context.value() & PRIVATE_MEMORY_CONTEXT != 0 => {
+                aarch64_ir::MemoryOrder::Relaxed
+            }
             TsoMode::AcqRel => aarch64_ir::MemoryOrder::AcqRel,
             TsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
         }
     }
 
     #[inline]
-    fn vector_memory_order(&self) -> aarch64_ir::MemoryOrder {
+    fn vector_memory_order(&self, context: TranslationContext) -> aarch64_ir::MemoryOrder {
         match self.context.translation_options().vector_tso_mode {
-            VectorTsoMode::MatchTso => self.memory_order(),
+            VectorTsoMode::MatchTso => self.memory_order(context),
             VectorTsoMode::Relaxed => aarch64_ir::MemoryOrder::Relaxed,
         }
     }

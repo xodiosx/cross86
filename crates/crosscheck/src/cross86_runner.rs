@@ -1387,7 +1387,7 @@ mod tests {
     use runtime::fault::TrapVector;
     use runtime::frontend::GuestMode;
 
-    fn live_wide_hazard_request(program: &[u8]) -> TestRequest {
+    fn register_pressure_request(program: &[u8]) -> TestRequest {
         let mem_base = crate::generate::TEST_MEM_BASE_X64;
         let mut request = TestRequest {
             guest_mode: GuestMode::X86_64,
@@ -1412,12 +1412,44 @@ mod tests {
     }
 
     #[test]
+    fn constrained_variable_shift_preserves_memory_and_flags() {
+        let _guard = cross86_test_guard();
+        let runner = Cross86Runner::new_with_options(
+            GuestMode::X86_64,
+            Cross86RunnerOptions {
+                register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+                ..Cross86RunnerOptions::default()
+            },
+        )
+        .unwrap_or_else(|err| panic!("constrained runner failed: {err:?}"));
+        let mut request = register_pressure_request(&[0x66, 0xd3, 0x23]); // shl word [rbx], cl
+        request.rflags = 0xad7;
+        request.mem_init[0x200..0x204].copy_from_slice(&[1, 0x80, 0x55, 0xaa]);
+        for count in [0, 1, 32] {
+            request.gpr[1] = count;
+            let response = runner
+                .run(&request)
+                .unwrap_or_else(|err| panic!("shift by {count} failed: {err:?}"));
+            assert!(!response.faulted);
+            let bytes = &response.mem_out[0x200..0x204];
+            if count == 1 {
+                assert_eq!(bytes, &[2, 0, 0x55, 0xaa]);
+                // AF is undefined after a nonzero shift.
+                assert_eq!(response.rflags & 0x8c5, 0x801);
+            } else {
+                assert_eq!(bytes, &request.mem_init[0x200..0x204]);
+                assert_eq!(response.rflags & 0x8d5, request.rflags & 0x8d5);
+            }
+        }
+    }
+
+    #[test]
     fn constrained_live_wide_and_store_preserves_high_bits() {
         let _guard = cross86_test_guard();
         let rax = 0x1111_2222_3333_4444;
         let rcx = 0xaaaa_bbbb_cccc_dddd;
         let expected = rax & rcx;
-        let request = live_wide_hazard_request(&[
+        let request = register_pressure_request(&[
             0x48, 0x23, 0xc8, // and rcx, rax
             0x48, 0x89, 0x0b, // mov [rbx], rcx
         ]);
@@ -1467,7 +1499,7 @@ mod tests {
             (&[0x48, 0x03, 0xc8, 0x48, 0x89, 0x0b][..], "add+store"),
             (&[0x48, 0x23, 0xc8, 0x48, 0x03, 0xd1][..], "and+add"),
         ] {
-            let request = live_wide_hazard_request(program);
+            let request = register_pressure_request(program);
             let normal = default
                 .run(&request)
                 .unwrap_or_else(|error| panic!("{label}: default execution failed: {error}"));
@@ -1536,7 +1568,7 @@ mod tests {
     fn allocation_stress_removes_linux_only_scratch_and_vector_capacity() {
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.gpr_mask(),
-            (1 << 20) | (1 << 22) | (1 << 24)
+            (1 << 18) | (1 << 20) | (1 << 22) | (1 << 24)
         );
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.vector_mask(),
@@ -2336,8 +2368,8 @@ mod tests {
         assert_eq!(response.fault_rip, expected);
     }
 
-    /// Campaign seed 424242 case 1096, checked in verbatim: `lock xor
-    /// [rdi], r11 ; lock or [rsi], r13` with every entry arithmetic flag set
+    /// Campaign seed 424242 case 1096: `lock xor
+    /// [rdi], r11 ; lock or [rsi], r13` with CF and OF set on entry
     /// and the flags demanded only by the block exit. In the full engine
     /// context that NZCV demand stays deferrable, so the lowering must record
     /// a lazy source over the recomputed result; the broken form kept the
@@ -3931,6 +3963,49 @@ mod tests {
         assert_eq!(response.gpr[Gpr::Rax.index()], xcr0 & 0xffff_ffff);
         assert_eq!(response.gpr[Gpr::Rdx.index()], xcr0 >> 32);
         assert_eq!(response.rflags & 0x8d5, request.rflags & 0x8d5);
+    }
+
+    #[test]
+    fn masked_load_fault_preserves_both_halves_of_the_destination() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base: crate::generate::TEST_MEM_BASE_X64,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[Gpr::Rsp.index()] = guest_rsp(request.guest_mode);
+        request.gpr[Gpr::Rdi.index()] = request.mem_base;
+        let fault = crate::generate::TEST_FAULT_BASE_X64;
+        request.gpr[Gpr::Rsi.index()] = fault;
+        request.mem_init[0x20..0x30].fill(0x42);
+        request.mem_init[0x30..0x40].fill(0xa5);
+        let program = [
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu ymm1, [rdi + 32]
+            0xc4, 0xe2, 0xed, 0x8c, 0x0e, // vpmaskmovq ymm1, ymm2, [rsi]
+        ];
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[5] = 1;
+        for lane in 0..4 {
+            request.xmm[2] = [0; 16];
+            request.ymm_hi[2] = [0; 16];
+            let mask = if lane < 2 {
+                &mut request.xmm[2]
+            } else {
+                &mut request.ymm_hi[2]
+            };
+            mask[(lane % 2) * 8 + 7] = 0x80;
+            let response =
+                run_cross86(&request).unwrap_or_else(|err| panic!("masked load failed: {err:?}"));
+            assert!(response.faulted);
+            assert_eq!(response.fault_trap, TrapVector::Pf as u8);
+            assert_eq!(response.fault_addr, fault + lane as u64 * 8);
+            assert_eq!(response.xmm[1], [0x42; 16], "lane {lane}");
+            assert_eq!(response.ymm_hi[1], [0xa5; 16], "lane {lane}");
+        }
     }
 
     #[test]

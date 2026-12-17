@@ -1745,6 +1745,126 @@ fn shared_writable_mmap_alias_invalidates_existing_exec_mirror() {
 }
 
 #[test]
+fn first_shared_mapping_ends_private_execution_for_both_abis() {
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let process = LinuxProcess::new(mode);
+        let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+        let mut thread = process.new_thread();
+        let mut guest = GuestContext::default();
+        guest.backend.private_memory = true;
+        for (flags, private) in [
+            (MAP_PRIVATE, true),
+            (MAP_SHARED, false),
+            (MAP_PRIVATE, false),
+        ] {
+            let flags = flags | MAP_ANONYMOUS;
+            match mode {
+                GuestMode::X86_64 => {
+                    guest.gpr[Gpr::Rax.index()] = X64Sysno::mmap.nr();
+                    guest.gpr[Gpr::Rsi.index()] = process.host_page_size();
+                    guest.gpr[Gpr::Rdx.index()] = PROT_READ | PROT_WRITE;
+                    guest.gpr[Gpr::R10.index()] = flags;
+                    guest.gpr[Gpr::R8.index()] = u64::MAX;
+                }
+                GuestMode::X86 => {
+                    guest.gpr[Gpr::Rax.index()] = X86Sysno::mmap2.nr();
+                    guest.gpr[Gpr::Rcx.index()] = process.host_page_size();
+                    guest.gpr[Gpr::Rdx.index()] = PROT_READ | PROT_WRITE;
+                    guest.gpr[Gpr::Rsi.index()] = flags;
+                    guest.gpr[Gpr::Rdi.index()] = u32::MAX as u64;
+                }
+            }
+            assert_eq!(
+                dispatcher.dispatch(mode, &mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            assert!(
+                process
+                    .host_address_for_guest_range(guest.gpr[Gpr::Rax.index()], 4)
+                    .is_some()
+            );
+            assert_eq!(guest.backend.private_memory, private);
+            assert_eq!(process.has_shared_mappings(), !private);
+        }
+    }
+}
+
+#[test]
+fn read_only_mapping_changes_preserve_unrelated_private_code() {
+    use super::memory::{MemorySyscalls, MmapArgs};
+
+    let fd = hostcalls::memfd_create(c"cross86-read-only", 0)
+        .unwrap_or_else(|errno| panic!("memfd_create: {errno}"));
+    for (private, prot) in [
+        (true, PROT_READ),
+        (true, PROT_READ | PROT_EXEC),
+        (false, PROT_READ),
+    ] {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let page = process.host_page_size();
+        hostcalls::ftruncate(fd, page as i64).unwrap_or_else(|errno| panic!("ftruncate: {errno}"));
+        let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+        let mut thread = process.new_thread();
+        let mut guest = GuestContext::default();
+        guest.backend.private_memory = private;
+        for (syscall, arg2, arg3) in [
+            (
+                X64Sysno::mmap,
+                PROT_READ,
+                MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+            ),
+            (X64Sysno::mprotect, PROT_READ | PROT_WRITE, 0),
+            (X64Sysno::mremap, page, 0),
+            (X64Sysno::munmap, 0, 0),
+        ] {
+            let addr = dispatcher
+                .handle_mmap(
+                    &mut guest,
+                    MmapArgs {
+                        addr: 0,
+                        len: page,
+                        prot,
+                        flags: MAP_PRIVATE,
+                        fd,
+                        offset: 0,
+                    },
+                )
+                .unwrap_or_else(|errno| panic!("file mmap: {errno}"));
+            assert!(process.is_read_only_data(addr));
+            let _ = dispatcher.take_cache_invalidation();
+            guest.gpr[Gpr::Rax.index()] = syscall.nr();
+            guest.gpr[Gpr::Rdi.index()] = addr;
+            guest.gpr[Gpr::Rsi.index()] = page;
+            guest.gpr[Gpr::Rdx.index()] = arg2;
+            guest.gpr[Gpr::R10.index()] = arg3;
+            guest.gpr[Gpr::R8.index()] = u64::MAX;
+            assert_eq!(
+                dispatcher.dispatch_x86_64(&mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            let result = decode_guest_result(guest.gpr[Gpr::Rax.index()]);
+            assert!(result.is_ok(), "{syscall:?}: {result:?}");
+            let expected = if !private {
+                CacheInvalidation::All
+            } else if prot & PROT_EXEC != 0 {
+                CacheInvalidation::Range {
+                    start: addr,
+                    end: addr + page,
+                }
+            } else {
+                CacheInvalidation::Clean
+            };
+            assert_eq!(
+                dispatcher.take_cache_invalidation(),
+                expected,
+                "{syscall:?}"
+            );
+        }
+    }
+    hostcalls::close(fd).unwrap_or_else(|errno| panic!("close: {errno}"));
+}
+
+#[test]
 fn anonymous_mmap_accepts_zero_extended_negative_fd() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
@@ -2989,6 +3109,50 @@ fn openat_proc_self_maps_reports_guest_regions() {
 }
 
 #[test]
+fn openat_proc_statm_reads_the_registered_child() {
+    use super::fs::FileSyscalls;
+
+    const O_WRONLY: u64 = 1;
+
+    let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+        .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+    process.set_trace_shared(snap::install(None));
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let child = std::process::Command::new("/bin/true")
+        .spawn()
+        .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
+    let pid = child.id();
+    let path = format!("/proc/{pid}/statm");
+    let addr = 0x4200_5000;
+    map_bytes(&process, addr, format!("{path}\0").as_bytes());
+    let open = || dispatcher.handle_openat(abi::AT_FDCWD, addr, abi::O_RDONLY as u64, 0);
+
+    assert_eq!(open(), Err(abi::ENOENT));
+    snap::register_process(&process, u64::from(pid));
+    assert_eq!(
+        dispatcher.handle_openat(abi::AT_FDCWD, addr, O_WRONLY, 0),
+        Err(abi::EACCES)
+    );
+    let fd = open().unwrap_or_else(|err| panic!("statm open failed: {err}"));
+    let target = fs::read_link(format!("/proc/self/fd/{fd}"));
+    hostcalls::close_quietly(fd);
+    assert_eq!(dispatcher.handle_wait4(pid as i32, 0, 0, 0), Ok(pid as i32));
+    assert_eq!(open(), Err(abi::ENOENT));
+    assert_eq!(
+        target.unwrap_or_else(|err| panic!("statm readlink failed: {err}")),
+        Path::new(&path)
+    );
+
+    process
+        .write_memory(addr, b"/proc/self/statm\0")
+        .unwrap_or_else(|err| panic!("path write failed: {err}"));
+    let fd = open().unwrap_or_else(|err| panic!("self statm open failed: {err}"));
+    let bytes = read_all_host_fd(fd);
+    hostcalls::close_quietly(fd);
+    assert_eq!(bytes, procfs::build_proc_self_statm(&process).as_bytes());
+}
+
+#[test]
 fn openat_proc_self_auxv_reports_guest_entries() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
@@ -4067,6 +4231,21 @@ fn rt_sigprocmask_preserves_input_when_oldset_aliases_set() {
 }
 
 #[test]
+fn wait4_releases_a_child_even_without_a_status_pointer() {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    process.set_trace_shared(snap::install(None));
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let child = std::process::Command::new("/bin/true")
+        .spawn()
+        .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
+    let pid = child.id();
+    snap::register_process(&process, u64::from(pid));
+    assert!(snap::has_process(&process, u64::from(pid)));
+    assert_eq!(dispatcher.handle_wait4(pid as i32, 0, 0, 0), Ok(pid as i32));
+    assert!(!snap::has_process(&process, u64::from(pid)));
+}
+
+#[test]
 fn x86_waitid_writes_compat_siginfo_pid() {
     const P_PID: u64 = 1;
     const WEXITED: u64 = 4;
@@ -4075,6 +4254,7 @@ fn x86_waitid_writes_compat_siginfo_pid() {
 
     let process = LinuxProcess::with_default_address_space(GuestMode::X86)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+    process.set_trace_shared(snap::install(None));
     let dispatcher = LinuxSyscallDispatcher::new(process.clone());
     let mut thread = process.new_thread();
     let mut guest = GuestContext::default();
@@ -4088,10 +4268,11 @@ fn x86_waitid_writes_compat_siginfo_pid() {
         )
         .unwrap_or_else(|err| panic!("siginfo map failed: {err}"));
 
-    let mut child = std::process::Command::new("/bin/true")
+    let child = std::process::Command::new("/bin/true")
         .spawn()
         .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
     let child_pid = child.id();
+    snap::register_process(&process, u64::from(child_pid));
     let mut observed_pid = 0;
     for _ in 0..100 {
         guest.gpr[Gpr::Rax.index()] = X86Sysno::waitid.nr();
@@ -4115,10 +4296,18 @@ fn x86_waitid_writes_compat_siginfo_pid() {
         sleep(Duration::from_millis(1));
     }
 
-    child
-        .wait()
-        .unwrap_or_else(|err| panic!("child reap failed: {err}"));
     assert_eq!(observed_pid, child_pid);
+    assert!(snap::has_process(&process, u64::from(child_pid)));
+
+    guest.gpr[Gpr::Rax.index()] = X86Sysno::waitid.nr();
+    guest.gpr[Gpr::Rdx.index()] = 0;
+    guest.gpr[Gpr::Rsi.index()] = WEXITED;
+    assert_eq!(
+        dispatcher.dispatch_x86(&mut thread, &mut guest),
+        LinuxSyscallOutcome::Continue
+    );
+    assert_eq!(guest.gpr[Gpr::Rax.index()], 0);
+    assert!(!snap::has_process(&process, u64::from(child_pid)));
 }
 
 #[test]
@@ -6701,9 +6890,8 @@ fn x86_recvmmsg_readonly_msgvec_closes_subsequent_scm_rights_fds() {
         .protect(msgvec_page, page_size, MappingPerms::READ)
         .unwrap_or_else(|err| panic!("protect msgvec ro failed: {err}"));
 
-    let fds_before = fs::read_dir("/proc/self/fd")
-        .unwrap_or_else(|err| panic!("read /proc/self/fd before failed: {err}"))
-        .count();
+    let socket = fs::metadata(format!("/proc/self/fd/{tx_fd}"))
+        .unwrap_or_else(|err| panic!("socket metadata: {err}"));
 
     let dispatcher = LinuxSyscallDispatcher::new(process.clone());
     assert_eq!(
@@ -6711,11 +6899,37 @@ fn x86_recvmmsg_readonly_msgvec_closes_subsequent_scm_rights_fds() {
         Err(ERRNO_EFAULT)
     );
 
-    let fds_after = fs::read_dir("/proc/self/fd")
-        .unwrap_or_else(|err| panic!("read /proc/self/fd after failed: {err}"))
-        .count();
-
+    let copies = open_fd_count_for(&socket);
     hostcalls::close_quietly(rx_fd);
     hostcalls::close_quietly(tx_fd);
-    assert_eq!(fds_before, fds_after);
+    assert_eq!(copies, 1, "only the original socket should remain open");
+}
+
+pub(super) fn open_fd_count_for(target: &fs::Metadata) -> usize {
+    fs::read_dir("/proc/self/fd")
+        .unwrap_or_else(|err| panic!("read open descriptors: {err}"))
+        .filter_map(|entry| fs::metadata(entry.ok()?.path()).ok())
+        .filter(|file| (file.dev(), file.ino()) == (target.dev(), target.ino()))
+        .count()
+}
+
+#[test]
+fn clone3_accepts_zero_extensions_and_rejects_invalid_sizes() {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let page = process.host_page_size();
+    let base = process
+        .map_anonymous(None, page, MappingPerms::READ | MappingPerms::WRITE, None)
+        .unwrap_or_else(|err| panic!("map clone arguments: {err}"));
+    let read = |addr, len| dispatcher.read_clone3_args(addr, len);
+    for len in [64, 80, 88, 96, page] {
+        assert_eq!(read(base, len), Ok(GuestClone3Args::default()));
+    }
+    assert_eq!(read(base, 63), Err(ERRNO_EINVAL));
+    assert_eq!(read(base, page + 1), Err(ERRNO_E2BIG));
+    assert_eq!(read(base + page - 88, 96), Err(ERRNO_EFAULT));
+    process
+        .write_memory(base + 88, &[1])
+        .unwrap_or_else(|err| panic!("write extension: {err}"));
+    assert_eq!(read(base, 96), Err(ERRNO_E2BIG));
 }

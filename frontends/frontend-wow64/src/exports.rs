@@ -86,6 +86,11 @@ pub extern "C" fn BTCpuProcessTerm(_process: Handle, after: i32, _status: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuThreadInit() {
+    if let Some(process) = process::get()
+        && process.hardware_tso
+    {
+        let _ = ntdll::enable_hardware_tso();
+    }
     if thread::current().is_none() {
         let _ = thread::initialize_current();
     }

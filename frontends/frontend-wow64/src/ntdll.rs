@@ -229,19 +229,37 @@ pub fn commit(address: *mut c_void, size: usize, protection: u32) -> Result<(), 
 }
 
 pub fn allocate_bop() -> Option<usize> {
-    let mut address = ptr::null_mut();
-    let mut region_size = 4;
-    let status = unsafe {
-        NtAllocateVirtualMemory(
-            CURRENT_PROCESS,
-            &mut address,
-            (1_u64 << 31) - 1,
-            &mut region_size,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_EXECUTE_READWRITE,
-        )
+    const LIMIT: usize = 0x7fff_0000;
+    let try_alloc = || -> Option<usize> {
+        let mut address = ptr::null_mut();
+        let mut region_size = 4096;
+        let status = unsafe {
+            NtAllocateVirtualMemory(
+                CURRENT_PROCESS,
+                &mut address,
+                (1_u64 << 31) - 1,
+                &mut region_size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        (status >= 0 && !address.is_null() && address as usize <= u32::MAX as usize)
+            .then_some(address as usize)
     };
-    (status >= 0 && address as usize <= u32::MAX as usize).then_some(address as usize)
+    let first = try_alloc()?;
+    if first < LIMIT {
+        return Some(first);
+    }
+    let second = try_alloc();
+    let _ = free(first);
+    match second {
+        Some(addr) if addr < LIMIT => Some(addr),
+        Some(addr) => {
+            let _ = free(addr);
+            None
+        }
+        None => None,
+    }
 }
 
 pub fn free(address: usize) -> bool {

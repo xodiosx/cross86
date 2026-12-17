@@ -1206,24 +1206,30 @@ pub(crate) struct RuntimeStubs {
 impl RuntimeStubs {
     pub(crate) fn new(features: HostFeatures) -> Self {
         let afp = features.contains(HostFeatures::AFP);
+        let apple_afpcr = !afp && features.contains(HostFeatures::APPLE_AFPCR);
+        let apflg = features.contains(
+            HostFeatures::APPLE_APFLG | HostFeatures::FLAGM | HostFeatures::FLAGM2,
+        );
         let mut words = Vec::with_capacity(128);
         let dispatch_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_dispatch_entry(&mut words, afp)
+        emit_dispatch_entry(&mut words, afp, apple_afpcr, apflg)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let native_exit_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
         #[cfg(target_arch = "arm64ec")]
         {
-            append_jit(&mut words, |writer| {
-                jit!(writer;
-                    stp X(FLAG_PF), X(FLAG_AF), [sp, #HOST_NATIVE_FLAGS_SLOT * 8]
-                )
-            })
-            .unwrap_or_else(|_| unreachable!("native flag frame offset is encodable"));
-            emit_guest_fp_leave(&mut words)
+            if !apflg {
+                append_jit(&mut words, |writer| {
+                    jit!(writer;
+                        stp X(FLAG_PF), X(FLAG_AF), [sp, #HOST_NATIVE_FLAGS_SLOT * 8]
+                    )
+                })
+                .unwrap_or_else(|_| unreachable!("native flag frame offset is encodable"));
+            }
+            emit_guest_fp_leave(&mut words, apple_afpcr)
                 .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
-            emit_native_state_store(&mut words)
+            emit_native_state_store(&mut words, apflg)
                 .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
             let no_continuation = words.len();
             words.push(enc::cbz(1, 30, 0));
@@ -1267,9 +1273,9 @@ impl RuntimeStubs {
                 adr_delta(resume_address, native_resume)
                     .unwrap_or_else(|_| unreachable!("shared code is small")),
             );
-            emit_guest_pf_af_load(&mut words)
+            emit_guest_pf_af_load(&mut words, apflg)
                 .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-            emit_guest_fp_enter(&mut words, afp)
+            emit_guest_fp_enter(&mut words, afp, apple_afpcr)
                 .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
             words.push(enc::br(TRANSFER_VALUE.into()));
         }
@@ -1323,25 +1329,27 @@ impl RuntimeStubs {
             );
         }
         words.push(enc::orr_shifted(1, 30, 31, TRANSFER_VALUE.into(), 0, 0));
-        emit_guest_fp_leave(&mut words)
+        emit_guest_fp_leave(&mut words, apple_afpcr)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
-        emit_guest_store(&mut words)
+        emit_guest_store(&mut words, apflg)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
-        let return_branches = emit_resolver_call(&mut words, afp)
+        let return_branches = emit_resolver_call(&mut words, afp, apple_afpcr, apflg)
             .unwrap_or_else(|_| unreachable!("shared resolver branches are encodable"));
         let return_word = words.len();
         let return_offset =
             byte_offset(return_word).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_guest_fp_leave(&mut words)
+        emit_guest_fp_leave(&mut words, apple_afpcr)
             .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
-        emit_guest_store(&mut words)
+        emit_guest_store(&mut words, apflg)
             .unwrap_or_else(|_| unreachable!("guest context offsets are encodable"));
         let return_to_host = words.len();
         words.push(enc::b(0));
         let recovery_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_guest_fp_leave(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        // Recovery already merged the captured FPSR. A signal handler may
+        // have replaced MXCSR since then, so do not replay the old flags.
+        emit_host_fp_restore(&mut words, apple_afpcr)
+            .unwrap_or_else(|_| unreachable!("host FP state offsets are encodable"));
         let host_return = words.len();
         emit_host_return(&mut words);
         words[return_to_host] = enc::b(
@@ -1511,8 +1519,16 @@ impl RuntimeAbi {
         string_fault_semantics: aarch64_codegen::StringFaultSemantics,
         constraints: RegisterConstraints,
     ) -> CompileConfig {
+        let apflg = features.contains(
+            HostFeatures::APPLE_APFLG | HostFeatures::FLAGM | HostFeatures::FLAGM2,
+        );
+        let base_allocatable_gprs = if apflg {
+            ALLOCATABLE_GPRS | (1 << FLAG_PF) | (1 << FLAG_AF)
+        } else {
+            ALLOCATABLE_GPRS
+        };
         let gprs = RegisterBank::new(
-            register_set::<GprClass>(ALLOCATABLE_GPRS & !constraints.gpr_mask()),
+            register_set::<GprClass>(base_allocatable_gprs & !constraints.gpr_mask()),
             register_set::<GprClass>(SCRATCH_GPRS & !constraints.scratch_gpr_mask()),
         )
         .unwrap_or_else(|| unreachable!("runtime GPR banks are disjoint"));
@@ -1529,11 +1545,6 @@ impl RuntimeAbi {
         let state_base = gpr(STATE_BASE);
         let config = CompileConfig::new(gprs, vectors, result, state_base)
             .unwrap_or_else(|| unreachable!("runtime ABI reserves the state base"))
-            .with_atomic_locks(
-                aarch64_codegen::StateOffset::new(GuestContextLayout::ATOMIC_LOCK_TABLE as u32),
-                aarch64_codegen::StateOffset::new(GuestContextLayout::ACTIVE_ATOMIC_LOCK as u32),
-                runtime::helpers::atomic::ATOMIC_LOCK_MASK,
-            )
             .with_string_fault_semantics(string_fault_semantics)
             .with_call_clobbers(CallClobbers::new(
                 register_set::<GprClass>(1 << CALLRET_SP),
@@ -1563,9 +1574,12 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::AFP) {
             codegen_features = codegen_features.union(Aarch64Features::AFP);
-        }
-        if features.contains(HostFeatures::RPRES) {
-            codegen_features = codegen_features.union(Aarch64Features::RPRES);
+            // ARMv8.7 FEAT_RPRES 12-bit FRECPE/FRSQRTE precision is only active
+            // when FPCR.AH == 1 (controlled by FEAT_AFP). Without AFP, hardware
+            // returns 8-bit estimates that violate x86 RCPPS/RSQRTPS accuracy.
+            if features.contains(HostFeatures::RPRES) {
+                codegen_features = codegen_features.union(Aarch64Features::RPRES);
+            }
         }
         if features.contains(HostFeatures::NATIVE_RNG) {
             codegen_features = codegen_features.union(Aarch64Features::RNG);
@@ -1584,6 +1598,18 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::WFXT) {
             codegen_features = codegen_features.union(Aarch64Features::WFXT);
+        }
+        if features.contains(HostFeatures::HARDWARE_TSO) {
+            codegen_features = codegen_features.union(Aarch64Features::HARDWARE_TSO);
+        }
+        if features.contains(HostFeatures::JSCVT) {
+            codegen_features = codegen_features.union(Aarch64Features::JSCVT);
+        }
+        if apflg {
+            codegen_features = codegen_features.union(Aarch64Features::APPLE_APFLG);
+        }
+        if features.contains(HostFeatures::APPLE_AFPCR) {
+            codegen_features = codegen_features.union(Aarch64Features::APPLE_AFPCR);
         }
         let config = config
             .with_features(codegen_features)
@@ -3099,7 +3125,12 @@ fn emit_shared_tail(words: &mut Vec<u32>, entry_offset: usize) -> Result<(), Bac
     Ok(())
 }
 
-fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2], BackendError> {
+fn emit_resolver_call(
+    words: &mut Vec<u32>,
+    afp: bool,
+    apple_afpcr: bool,
+    apflg: bool,
+) -> Result<[(usize, u8); 2], BackendError> {
     words.push(enc::orr_shifted(1, ABI_ARG2.into(), 31, 30, 0, 0));
     words.push(enc::ldr_uoff(
         1,
@@ -3134,10 +3165,10 @@ fn emit_resolver_call(words: &mut Vec<u32>, afp: bool) -> Result<[(usize, u8); 2
         0,
     ));
     words.push(enc::ldp_post(1, STATE_BASE.into(), 30, 31, 2));
-    emit_guest_load(words)?;
+    emit_guest_load(words, apflg)?;
     let unresolved = words.len();
     words.push(enc::cbz(1, TRANSFER_VALUE.into(), 0));
-    emit_guest_fp_enter(words, afp)?;
+    emit_guest_fp_enter(words, afp, apple_afpcr)?;
     words.push(enc::br(TRANSFER_VALUE.into()));
     Ok([
         (missing_resolver, TRANSFER_VALUE),
@@ -3178,7 +3209,12 @@ fn emit_frame_open(words: &mut Vec<u32>, frame: u32) {
     emit_sp_adjust(words, frame, false);
 }
 
-fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+fn emit_dispatch_entry(
+    words: &mut Vec<u32>,
+    afp: bool,
+    apple_afpcr: bool,
+    apflg: bool,
+) -> Result<(), BackendError> {
     emit_dispatch_save(words);
     words.push(enc::orr_shifted(
         1,
@@ -3189,8 +3225,8 @@ fn emit_dispatch_entry(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
         0,
     ));
     emit_dispatch_fp_save(words);
-    emit_guest_load(words)?;
-    emit_guest_fp_enter(words, afp)?;
+    emit_guest_load(words, apflg)?;
+    emit_guest_fp_enter(words, afp, apple_afpcr)?;
     words.push(enc::br(TRANSFER_VALUE.into()));
     Ok(())
 }
@@ -3276,7 +3312,7 @@ fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) {
     }
 }
 
-fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_load(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
     emit_guest_register_pairs::<true>(words);
     words.push(enc::ldr_uoff(
         1,
@@ -3284,16 +3320,34 @@ fn emit_guest_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
     ));
-    emit_guest_flags_load(words)
+    emit_guest_flags_load(words, apflg)
 }
 
-fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_flags_load(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         0,
         CODEGEN_RESULT.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
     ));
+    if apflg {
+        append_jit(words, |writer| {
+            jit!(writer;
+                ubfx W(CACHE_ADDR), W(CODEGEN_RESULT), #6, #2;
+                lsl W(CACHE_ADDR), W(CACHE_ADDR), #30;
+                ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #11, #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #28, #1;
+                eor W(ABI_SCRATCH), W(CODEGEN_RESULT), #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #29, #1;
+                ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #4, #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #27, #1;
+                ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #2, #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #26, #1;
+                msr S3_3_C4_C2_0, X(CACHE_ADDR)
+            )
+        })?;
+        return Ok(());
+    }
     append_jit(words, |writer| {
         jit!(writer;
             ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
@@ -3313,13 +3367,25 @@ fn emit_guest_flags_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
 }
 
 #[cfg(target_arch = "arm64ec")]
-fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_pf_af_load(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
     words.push(enc::ldr_uoff(
         0,
         CODEGEN_RESULT.into(),
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
     ));
+    if apflg {
+        return append_jit(words, |writer| {
+            jit!(writer;
+                mrs X(CACHE_ADDR), S3_3_C4_C2_0;
+                ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #4, #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #27, #1;
+                ubfx W(ABI_SCRATCH), W(CODEGEN_RESULT), #2, #1;
+                bfi W(CACHE_ADDR), W(ABI_SCRATCH), #26, #1;
+                msr S3_3_C4_C2_0, X(CACHE_ADDR)
+            )
+        });
+    }
     append_jit(words, |writer| {
         jit!(writer;
             ubfx W(FLAG_AF), W(CODEGEN_RESULT), #4, #1;
@@ -3330,7 +3396,7 @@ fn emit_guest_pf_af_load(words: &mut Vec<u32>) -> Result<(), BackendError> {
     })
 }
 
-fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_store(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
     emit_guest_register_pairs::<false>(words);
     words.push(enc::str_uoff(
@@ -3339,11 +3405,11 @@ fn emit_guest_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
     ));
-    emit_guest_flags_store(words)
+    emit_guest_flags_store(words, apflg)
 }
 
 #[cfg(target_arch = "arm64ec")]
-fn emit_native_state_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_native_state_store(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
     words.push(enc::mrs(CACHE_ADDR.into(), enc::NZCV_SYSREG));
     words.push(enc::str_uoff(
         1,
@@ -3351,10 +3417,35 @@ fn emit_native_state_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
         STATE_BASE.into(),
         scaled_offset(GuestContextLayout::CALLRET_STACK_PTR, 8)?,
     ));
-    emit_guest_flags_store(words)
+    emit_guest_flags_store(words, apflg)
 }
 
-fn emit_guest_flags_store(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_flags_store(words: &mut Vec<u32>, apflg: bool) -> Result<(), BackendError> {
+    if apflg {
+        append_jit(words, |writer| {
+            jit!(writer;
+                mov W(CODEGEN_RESULT), WZR;
+                ubfx W(ABI_SCRATCH), W(CACHE_ADDR), #26, #1;
+                bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #2, #1;
+                ubfx W(ABI_SCRATCH), W(CACHE_ADDR), #27, #1;
+                bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #4, #1;
+                lsr W(ABI_SCRATCH), W(CACHE_ADDR), #28;
+                bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #11, #1;
+                lsr W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+                bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #0, #1;
+                eor W(CODEGEN_RESULT), W(CODEGEN_RESULT), #1;
+                lsr W(ABI_SCRATCH), W(ABI_SCRATCH), #1;
+                bfi W(CODEGEN_RESULT), W(ABI_SCRATCH), #6, #2
+            )
+        })?;
+        words.push(enc::str_uoff(
+            0,
+            CODEGEN_RESULT.into(),
+            STATE_BASE.into(),
+            scaled_offset(GuestContextLayout::ARITHMETIC_FLAGS, 4)?,
+        ));
+        return Ok(());
+    }
     append_jit(words, |writer| {
         jit!(writer;
             mov W(CODEGEN_RESULT), WZR;
@@ -3416,13 +3507,29 @@ fn emit_host_restore(words: &mut Vec<u32>) {
     ));
 }
 
-fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendError> {
+fn emit_guest_fp_enter(
+    words: &mut Vec<u32>,
+    afp: bool,
+    apple_afpcr: bool,
+) -> Result<(), BackendError> {
     let mxcsr = GuestContextLayout::MXCSR as i64;
     let fpcr = CODEGEN_RESULT;
     let orig = CACHE_ADDR;
     let work = ABI_SCRATCH;
+    if apple_afpcr {
+        append_jit(words, |writer| {
+            jit!(writer;
+                ldr W(work), [X(STATE_BASE), #mxcsr];
+                ubfx W(fpcr), W(work), #6, #1;
+                lsr W(work), W(work), #15;
+                bfi W(fpcr), W(work), #1, #1
+            )?;
+            writer.emit_word(enc::msr_apple_afpcr(fpcr.into()))
+        })?;
+    }
     append_jit(words, |writer| {
         jit!(writer;
+            msr S3_3_C4_C4_1, XZR;
             mrs X(orig), S3_3_C4_C4_0;
             ldr W(work), [X(STATE_BASE), #mxcsr];
             mov X(fpcr), X(orig)
@@ -3445,10 +3552,37 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
     append_jit(words, |writer| jit!(writer; msr S3_3_C4_C4_0, X(fpcr)))
 }
 
-fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
+fn emit_guest_fp_leave(words: &mut Vec<u32>, apple_afpcr: bool) -> Result<(), BackendError> {
     let cur = CODEGEN_RESULT;
     let host = ABI_SCRATCH;
-    append_jit(words, |writer| jit!(writer; mrs X(cur), S3_3_C4_C4_0))?;
+    // Direct links keep accumulating in FPSR. Publish the guest status
+    // before the resolver, state save or a return to the host.
+    let mxcsr = GuestContextLayout::MXCSR as i64;
+    words.push(enc::mrs(cur.into(), enc::FPSR_SYSREG));
+    let empty = words.len();
+    words.push(enc::cbz(0, cur.into(), 0));
+    append_jit(words, |writer| {
+        jit!(writer; ldr W(CACHE_ADDR), [X(STATE_BASE), #mxcsr])?;
+        aarch64_codegen::emit_mxcsr(writer, CACHE_ADDR, cur, host, cur)?;
+        jit!(writer; str W(cur), [X(STATE_BASE), #mxcsr])
+    })?;
+    words[empty] = enc::cbz(0, cur.into(), branch19_delta(empty, words.len())?);
+    emit_host_fp_restore(words, apple_afpcr)
+}
+
+fn emit_host_fp_restore(words: &mut Vec<u32>, apple_afpcr: bool) -> Result<(), BackendError> {
+    let cur = CODEGEN_RESULT;
+    let host = ABI_SCRATCH;
+    if apple_afpcr {
+        words.push(enc::msr_apple_afpcr(31));
+    }
+    append_jit(words, |writer| {
+        jit!(writer;
+            ldr X(host), [sp, #HOST_FP_SAVE_OFFSET + 8];
+            msr S3_3_C4_C4_1, X(host);
+            mrs X(cur), S3_3_C4_C4_0
+        )
+    })?;
     if cfg!(target_arch = "arm64ec") {
         append_jit(
             words,

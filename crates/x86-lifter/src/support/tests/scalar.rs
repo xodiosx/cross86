@@ -435,10 +435,9 @@ fn classifies_scalar_and_control_families_exactly() {
             inst.code()
         );
     }
-    for code in [Code::Rdsspd_r32, Code::Rdsspq_r64] {
-        assert_eq!(instruction_class(code), InstClass::ReadShadowStackPointer);
-    }
     for code in [
+        Code::Rdsspd_r32,
+        Code::Rdsspq_r64,
         Code::Rstorssp_m64,
         Code::Saveprevssp,
         Code::Incsspd_r32,

@@ -28,6 +28,7 @@ pub struct Process {
     pub query_virtual_memory_id: Option<u32>,
     pub unix_dispatcher: Option<unsafe extern "C" fn(u64, u32, *mut core::ffi::c_void) -> u64>,
     pub bnet_force_x86: BnetForceX86,
+    pub hardware_tso: bool,
     terminating: AtomicBool,
     threads: Mutex<Vec<ThreadRecord>>,
 }
@@ -42,7 +43,7 @@ static PROCESS: Once<Process> = Once::new();
 
 pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
-        let features = host_features();
+        let mut features = host_features();
         let platform = ntdll::code_heap_platform();
         let resolved = crate::config::resolve().unwrap_or_else(|error| {
             ntdll::debug_print(&alloc::format!("WOW64 configuration error: {error}"));
@@ -50,6 +51,11 @@ pub fn initialize() -> &'static Process {
         });
         let config = resolved.config;
         let options = config.translation;
+        if options.use_hardware_tso {
+            features |= backend_aarch64::HostFeatures::HARDWARE_TSO;
+        } else {
+            features.remove(backend_aarch64::HostFeatures::HARDWARE_TSO);
+        }
         if ntdll::unix_call_dispatcher().is_some() && !options.use_hardware_tso {
             ntdll::set_unix_env_if_unset(c"tu_override_uncached_as_cache_coherent", c"true");
         }
@@ -86,6 +92,7 @@ pub fn initialize() -> &'static Process {
             ),
             unix_dispatcher: ntdll::unix_call_dispatcher(),
             bnet_force_x86,
+            hardware_tso: options.use_hardware_tso,
             terminating: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }

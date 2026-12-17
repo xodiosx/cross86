@@ -1,7 +1,7 @@
 use super::fd::FdSyscalls;
 use super::fs::FileSyscalls;
 use super::io::IoSyscalls;
-use super::memory::MemorySyscalls;
+use super::memory::{MemorySyscalls, MmapArgs};
 use super::net::NetworkSyscalls;
 use super::numbers::X86Sysno;
 use super::path::PathSyscalls;
@@ -895,12 +895,17 @@ impl LinuxSyscallDispatcher {
                     self.handle_socketcall32(args.ebx, args.ecx)
                 )
             }
-            X86Sysno::ipc => dispatch_x86_result!(
-                thread,
-                guest,
-                syscall,
-                self.handle_ipc32(args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp)
-            ),
+            X86Sysno::ipc => {
+                if args.ebx as u32 & 0xffff == X86_IPC_SHMAT {
+                    crate::host_tso::share_memory(guest);
+                }
+                dispatch_x86_result!(
+                    thread,
+                    guest,
+                    syscall,
+                    self.handle_ipc32(args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp)
+                )
+            }
             X86Sysno::lseek => dispatch_x86_result!(
                 thread,
                 guest,
@@ -1081,16 +1086,17 @@ impl LinuxSyscallDispatcher {
                 self.handle_fchmodat(args.ebx_i32(), args.ecx, args.edx)
             ),
             X86Sysno::mmap => {
-                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap32(args.ebx))
+                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap32(guest, args.ebx))
             }
             X86Sysno::mmap2 => {
-                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap2(args))
+                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap2(guest, args))
             }
             X86Sysno::mremap => dispatch_x86_result!(
                 thread,
                 guest,
                 syscall,
                 self.handle_mremap(
+                    guest,
                     args.ebx,
                     args.ecx,
                     args.edx,
@@ -1103,7 +1109,7 @@ impl LinuxSyscallDispatcher {
                     thread,
                     guest,
                     syscall,
-                    self.handle_munmap(args.ebx, args.ecx)
+                    self.handle_munmap(guest, args.ebx, args.ecx)
                 )
             }
             X86Sysno::mprotect => {
@@ -1111,7 +1117,7 @@ impl LinuxSyscallDispatcher {
                     thread,
                     guest,
                     syscall,
-                    self.handle_mprotect(args.ebx, args.ecx, args.edx)
+                    self.handle_mprotect(guest, args.ebx, args.ecx, args.edx)
                 )
             }
             X86Sysno::uname => {
@@ -1940,11 +1946,9 @@ impl LinuxSyscallDispatcher {
 
         hostcalls::waitid(idtype, id, host_info.as_mut_ptr(), options, rusage_ptr)?;
 
+        // SAFETY: waitid succeeded and the buffer was zeroed for WNOHANG.
+        let guest_info = self.waitid_result(unsafe { host_info.assume_init() }, options);
         if info_addr != 0 {
-            let guest_info = guest_siginfo_from_host(unsafe {
-                // SAFETY: waitid succeeded and filled siginfo_t.
-                host_info.assume_init()
-            });
             write_guest_pod(&self.process, info_addr, &GuestX86SigInfo::from(guest_info))?;
         }
         if rusage_addr != 0 {
@@ -2486,30 +2490,36 @@ impl LinuxSyscallDispatcher {
         crate::tls32::write_user_desc(&self.process, desc_addr, desc)
     }
 
-    fn handle_mmap32(&self, args_addr: u64) -> Result<u64, i32> {
+    fn handle_mmap32(&self, guest: &mut GuestContext, args_addr: u64) -> Result<u64, i32> {
         let args = read_guest_pod::<GuestMmapArgs32>(&self.process, args_addr)?;
         self.handle_mmap(
-            u64::from(args.addr),
-            u64::from(args.len),
-            u64::from(args.prot),
-            u64::from(args.flags),
-            i64::from(args.fd as i32),
-            u64::from(args.offset),
+            guest,
+            MmapArgs {
+                addr: u64::from(args.addr),
+                len: u64::from(args.len),
+                prot: u64::from(args.prot),
+                flags: u64::from(args.flags),
+                fd: args.fd as i32,
+                offset: u64::from(args.offset),
+            },
         )
     }
 
-    fn handle_mmap2(&self, args: X86SyscallArgs) -> Result<u64, i32> {
+    fn handle_mmap2(&self, guest: &mut GuestContext, args: X86SyscallArgs) -> Result<u64, i32> {
         let offset = args
             .ebp
             .checked_shl(X86_MMAP2_PAGE_SHIFT)
             .ok_or(ERRNO_EINVAL)?;
         self.handle_mmap(
-            args.ebx,
-            args.ecx,
-            args.edx,
-            args.esi,
-            i64::from(args.edi_i32()),
-            offset,
+            guest,
+            MmapArgs {
+                addr: args.ebx,
+                len: args.ecx,
+                prot: args.edx,
+                flags: args.esi,
+                fd: args.edi_i32(),
+                offset,
+            },
         )
     }
 
@@ -3155,11 +3165,6 @@ impl LinuxSyscallDispatcher {
         };
         let mut old_value = (old_addr != 0).then_some(crate::abi::HostItimerval::default());
         hostcalls::setitimer(which, new_value.as_ref(), old_value.as_mut())?;
-        if let Some(ref value) = new_value {
-            if value.it_value.tv_sec != 0 || value.it_value.tv_usec != 0 {
-                self.note_cache_all();
-            }
-        }
         if let Some(old) = old_value {
             let guest_old = GuestItimerval32X86 {
                 it_interval: GuestTimeval32X86 {

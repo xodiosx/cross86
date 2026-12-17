@@ -138,7 +138,10 @@ pub fn host_features() -> HostFeatures {
     if native.contains(HostFeatures::NATIVE_RNG) {
         features |= HostFeatures::RDRAND | HostFeatures::RDSEED;
     }
-    if crate::ntdll::unix_call_dispatcher().is_some() && features.contains(HostFeatures::RCPC2) {
+    if crate::ntdll::unix_call_dispatcher().is_some()
+        && features.contains(HostFeatures::RCPC2)
+        && !windows_aarch64::has_el1_host_features()
+    {
         features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
     }
     features

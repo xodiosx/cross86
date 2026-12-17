@@ -40,31 +40,39 @@ impl ConfigPreset {
     }
 
     pub fn apply(self, options: &mut TranslationOptions) {
+        options.sync_split_locks = self != Self::Performance;
+        options.adaptive_tso = matches!(self, Self::Default | Self::Performance);
         match self {
             Self::Default => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = false;
                 options.semantics = SemanticPolicy::performance();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
             Self::Performance => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::Relaxed;
                 options.x87_precision = X87Precision::Double;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = false;
                 options.semantics = SemanticPolicy::performance();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
             Self::Compat => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = true;
                 options.semantics = SemanticPolicy {
                     precise_faults: false,
                     reproduce_imul_parity: true,
@@ -75,9 +83,11 @@ impl ConfigPreset {
             Self::Strict => {
                 options.tso_mode = TsoMode::Barriered;
                 options.use_hardware_tso = false;
+                options.use_hardware_apflg = false;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = true;
+                options.simd_denormal_exceptions = true;
                 options.semantics = SemanticPolicy::precise();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
@@ -393,9 +403,13 @@ impl ProcessConfigPatch {
 pub struct TranslationOptionsPatch {
     pub tso_mode: Option<TsoMode>,
     pub use_hardware_tso: Option<bool>,
+    pub use_hardware_apflg: Option<bool>,
+    pub adaptive_tso: Option<bool>,
     pub vector_tso_mode: Option<VectorTsoMode>,
     pub x87_precision: Option<X87Precision>,
     pub strict_simd_alignment: Option<bool>,
+    pub simd_denormal_exceptions: Option<bool>,
+    pub sync_split_locks: Option<bool>,
     pub semantics: SemanticPolicyPatch,
     pub experimental: ExperimentalCodegenPatch,
 }
@@ -405,22 +419,37 @@ impl TranslationOptionsPatch {
     pub fn is_empty(&self) -> bool {
         self.tso_mode.is_none()
             && self.use_hardware_tso.is_none()
+            && self.use_hardware_apflg.is_none()
+            && self.adaptive_tso.is_none()
             && self.vector_tso_mode.is_none()
             && self.x87_precision.is_none()
             && self.strict_simd_alignment.is_none()
+            && self.simd_denormal_exceptions.is_none()
+            && self.sync_split_locks.is_none()
             && self.semantics.is_empty()
             && self.experimental.is_empty()
     }
 
     fn apply(&self, options: &mut TranslationOptions) {
+        // Explicit ordering overrides take priority over preset defaults.
+        if self.tso_mode.is_some() || self.vector_tso_mode.is_some() {
+            options.adaptive_tso = false;
+        }
+        assign(&mut options.adaptive_tso, self.adaptive_tso);
         assign(&mut options.tso_mode, self.tso_mode);
         assign(&mut options.use_hardware_tso, self.use_hardware_tso);
+        assign(&mut options.use_hardware_apflg, self.use_hardware_apflg);
         assign(&mut options.vector_tso_mode, self.vector_tso_mode);
         assign(&mut options.x87_precision, self.x87_precision);
         assign(
             &mut options.strict_simd_alignment,
             self.strict_simd_alignment,
         );
+        assign(
+            &mut options.simd_denormal_exceptions,
+            self.simd_denormal_exceptions,
+        );
+        assign(&mut options.sync_split_locks, self.sync_split_locks);
         self.semantics.apply(options);
         self.experimental.apply(options);
     }
@@ -446,8 +475,14 @@ impl TranslationOptionsPatch {
                         "Barriered, AcqRel, or Relaxed",
                     )?);
                 }
+                "adaptive_tso" => {
+                    patch.adaptive_tso = Some(expect_bool(path, key, value)?);
+                }
                 "use_hardware_tso" => {
                     patch.use_hardware_tso = Some(expect_bool(path, key, value)?);
+                }
+                "use_hardware_apflg" => {
+                    patch.use_hardware_apflg = Some(expect_bool(path, key, value)?);
                 }
                 "vector_tso_mode" => {
                     patch.vector_tso_mode = Some(parse_named(
@@ -466,6 +501,12 @@ impl TranslationOptionsPatch {
                         X87Precision::from_name,
                         "Extended or Double",
                     )?);
+                }
+                "sync_split_locks" => {
+                    patch.sync_split_locks = Some(expect_bool(path, key, value)?);
+                }
+                "simd_denormal_exceptions" => {
+                    patch.simd_denormal_exceptions = Some(expect_bool(path, key, value)?);
                 }
                 "strict_simd_alignment" => {
                     patch.strict_simd_alignment = Some(expect_bool(path, key, value)?);

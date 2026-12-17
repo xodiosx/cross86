@@ -312,7 +312,6 @@ instruction_classes! {
         Umonitor,
         Umwait,
         Tpause,
-        ReadShadowStackPointer,
         Lea,
         Mov,
         Exchange,

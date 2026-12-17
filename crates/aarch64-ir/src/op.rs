@@ -2405,7 +2405,6 @@ aarch64_ir_macros::define_ops! {
     #[state]
     #[faultable]
     #[fp]
-    #[implicit_nzcv_clobber]
     #[coalesce(value: lhs)]
     #[aux(operation: crate::FpMaskCompareOp)]
     ScalarFpMaskCompare(lhs: V128, rhs: V128) -> (value: V128);
@@ -2570,6 +2569,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(mask)]
     #[aux(address: crate::MemoryOperand)]
     LoadVectorMasked(mask: V128, base, index) -> (value: V128);
@@ -3270,6 +3270,10 @@ aarch64_ir_macros::define_ops! {
     #[faultable]
     SetFpMode(mxcsr: I32) -> ();
 
+    // Sticky SIMD exceptions raised since entering guest code or loading MXCSR.
+    #[state]
+    MergeFpStatus(mxcsr: I32) -> (value: I32);
+
     // Guest-visible timestamp derived from the host architectural counter.
     // This is stateful because consecutive reads must remain distinct.
     #[state]
@@ -3496,6 +3500,7 @@ mod tests {
         let early = OpProperties::FAULT_EARLY_CLOBBER;
         assert!(Opcode::AtomicNegMem.properties().contains(early));
         assert!(Opcode::StringCopy.properties().contains(early));
+        assert!(Opcode::LoadVectorMasked.properties().contains(early));
         assert!(!Opcode::LoadMemPair.properties().contains(early));
         assert!(!Opcode::VectorFpFmaPair.properties().contains(early));
         assert_ne!(Opcode::VectorFpFmaPair.late_uses(), 0);

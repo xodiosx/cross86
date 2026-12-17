@@ -76,12 +76,68 @@ const MEMORY_WINE_UNIX_FUNCS: u32 = 1000;
 const UNIX_CALL_JIT_WRITE_BEGIN: u32 = 0;
 const UNIX_CALL_JIT_WRITE_END: u32 = 1;
 const UNIX_CALL_SYNC_INSTRUCTION_CACHE: u32 = 2;
+const UNIX_CALL_PROBE_APPLE_APFLG: u32 = 3;
+const UNIX_CALL_PROBE_APPLE_AFP: u32 = 4;
 
 /// Layout must match `struct sync_icache_args` in `unixlib-darwin.c`.
 #[repr(C)]
 struct SyncInstructionCacheArgs {
     address: u64,
     size: u64,
+}
+
+/// Layout must match `struct apple_apflg_probe_result` in `unixlib-darwin.c`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct AppleApflgProbeResult {
+    pub gates_passed: u32,
+    pub active: u32,
+    pub pf_bit_is_even: u32,
+    pub reserved: u32,
+    pub gate1_a: u64,
+    pub gate1_b: u64,
+    pub gate1_c: u64,
+    pub gate4_handler: u64,
+    pub gate4_after: u64,
+}
+
+/// Layout must match `struct apple_afp_probe_result` in `unixlib-darwin.c`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct AppleAfpProbeResult {
+    pub active: u32,
+    pub reserved: u32,
+    pub fpcr_roundtrip: u64,
+    pub fpcr_handler: u64,
+    pub fpcr_after: u64,
+}
+
+pub(crate) fn has_wine_unix_lib() -> bool {
+    WINE_UNIX_LIB.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn probe_apple_apflg() -> Option<AppleApflgProbeResult> {
+    let mut result = AppleApflgProbeResult::default();
+    if wine_unix_call(
+        UNIX_CALL_PROBE_APPLE_APFLG,
+        ptr::addr_of_mut!(result).cast(),
+    ) {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn probe_apple_afp() -> Option<AppleAfpProbeResult> {
+    let mut result = AppleAfpProbeResult::default();
+    if wine_unix_call(
+        UNIX_CALL_PROBE_APPLE_AFP,
+        ptr::addr_of_mut!(result).cast(),
+    ) {
+        Some(result)
+    } else {
+        None
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -849,7 +905,7 @@ fn push_hex_utf16(dst: &mut Vec<u16>, mut value: usize) {
 }
 
 pub fn debug_print(message: &str) {
-    if let Some(output) = export(b"__wine_dbg_output") {
+    if let Some(output) = crate::call_checker::native_ntdll_export(b"__wine_dbg_output") {
         let output: unsafe extern "C" fn(*const u8) -> i32 =
             unsafe { core::mem::transmute(output) };
         const PREFIX: &[u8] = b"cross86: ";

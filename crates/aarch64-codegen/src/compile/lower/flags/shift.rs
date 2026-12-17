@@ -59,8 +59,9 @@ impl LowerCtx<'_, '_, '_> {
             None
         };
 
+        let hardware_apflg = self.emitter.config.features.has_apple_apflg();
         if bits >= 32 {
-            match (width, pf_output) {
+            match (width, if hardware_apflg { None } else { pf_output }) {
                 (Width::W32, Some((pf, _))) => {
                     jit!(self.writer(); ands W(pf.index()), W(result.index()), W(result.index()))?
                 }
@@ -73,6 +74,19 @@ impl LowerCtx<'_, '_, '_> {
                 (Width::X64, None) => {
                     jit!(self.writer(); ands XZR, X(result.index()), X(result.index()))?
                 }
+            }
+        } else if hardware_apflg {
+            let signed = self.scratch.take()?;
+            match bits {
+                8 => jit!(self.writer();
+                    sxtb W(signed.index()), W(result.index());
+                    ands WZR, W(signed.index()), W(signed.index())
+                )?,
+                16 => jit!(self.writer();
+                    sxth W(signed.index()), W(result.index());
+                    ands WZR, W(signed.index()), W(signed.index())
+                )?,
+                _ => return Err(CompileError::InvalidInstruction(self.inst)),
             }
         } else {
             if let Some((pf, _)) = pf_output {

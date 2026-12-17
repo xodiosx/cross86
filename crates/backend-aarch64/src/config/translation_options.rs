@@ -347,6 +347,12 @@ pub struct TranslationOptions {
     pub tso_mode: TsoMode,
     /// Prefer host hardware TSO when the frontend can enable it for this process.
     pub use_hardware_tso: bool,
+    /// Prefer Apple Silicon hardware AF/PF (ACTLR_EL1[4] / APFLG) when runtime
+    /// four-gate probing confirms hardware support and signal preservation.
+    pub use_hardware_apflg: bool,
+    /// Allow the Linux loader to start with private memory. The active
+    /// ordering is part of the translation context for each compiled unit.
+    pub adaptive_tso: bool,
     /// Vector memory ops need their own switch so experiments can decouple
     /// bulk SSE memory traffic from scalar memory ordering. The correctness
     /// default still follows x86 TSO: vector stores inside a critical section
@@ -361,6 +367,11 @@ pub struct TranslationOptions {
     /// operands are actually aligned, avoiding a branch-heavy check in hot
     /// memcpy/memset loops.
     pub strict_simd_alignment: bool,
+    /// Check SIMD operands in software for MXCSR.DE on hosts without AFP.
+    pub simd_denormal_exceptions: bool,
+    /// Stop peer Linux guest threads while committing a split LOCK.
+    /// This changes fault handling only, so compiled code can be shared.
+    pub sync_split_locks: bool,
     pub guest_abi: GuestAbiOptions,
     pub runtime_capabilities: RuntimeCapabilities,
     pub experimental_codegen: ExperimentalCodegenOptions,
@@ -375,12 +386,19 @@ impl TranslationOptions {
     {
         visit("tso_mode", self.tso_mode.reflect_name());
         visit("use_hardware_tso", bool_name(self.use_hardware_tso));
+        visit("use_hardware_apflg", bool_name(self.use_hardware_apflg));
+        visit("adaptive_tso", bool_name(self.adaptive_tso));
         visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
         visit(
             "strict_simd_alignment",
             bool_name(self.strict_simd_alignment),
         );
+        visit(
+            "simd_denormal_exceptions",
+            bool_name(self.simd_denormal_exceptions),
+        );
+        visit("sync_split_locks", bool_name(self.sync_split_locks));
         visit("precise_faults", bool_name(self.semantics.precise_faults));
         visit(
             "reproduce_imul_parity",
@@ -406,7 +424,7 @@ impl TranslationOptions {
         let mut bytes = [0_u8; 40];
         bytes[0..6].copy_from_slice(b"c86op2");
         bytes[6] = self.tso_mode as u8;
-        bytes[7] = u8::from(self.use_hardware_tso);
+        bytes[7] = u8::from(self.use_hardware_tso) | (u8::from(self.use_hardware_apflg) << 1);
         bytes[8] = self.vector_tso_mode as u8;
         bytes[9] = self.x87_precision as u8;
         bytes[10..18].copy_from_slice(&self.tsc.counter_to_guest.multiplier.to_le_bytes());
@@ -414,7 +432,8 @@ impl TranslationOptions {
         bytes[19..27].copy_from_slice(&self.tsc.guest_to_counter.multiplier.to_le_bytes());
         bytes[27] = self.tsc.guest_to_counter.shift;
         bytes[28..32].copy_from_slice(&self.tsc.aux.to_le_bytes());
-        bytes[32] = u8::from(self.strict_simd_alignment);
+        bytes[32] =
+            u8::from(self.strict_simd_alignment) | (u8::from(self.simd_denormal_exceptions) << 1);
         bytes[33] = self.guest_abi.software_interrupt as u8;
         bytes[34] = self.guest_abi.string_faults as u8;
         bytes[35] = u8::from(self.runtime_capabilities.callret_guard_pages)
@@ -433,10 +452,14 @@ impl TranslationOptions {
         Self {
             tso_mode: TsoMode::AcqRel,
             use_hardware_tso: true,
+            use_hardware_apflg: true,
+            adaptive_tso: true,
             vector_tso_mode: VectorTsoMode::MatchTso,
             x87_precision: X87Precision::Extended,
             tsc: TscClock::raw(),
             strict_simd_alignment: false,
+            simd_denormal_exceptions: false,
+            sync_split_locks: true,
             guest_abi: GuestAbiOptions::default(),
             runtime_capabilities: RuntimeCapabilities::default(),
             experimental_codegen: ExperimentalCodegenOptions::default(),
@@ -452,6 +475,14 @@ impl TranslationOptions {
         if self.use_hardware_tso {
             self.tso_mode = TsoMode::Relaxed;
         }
+        self
+    }
+
+    /// Applies the result of frontend-specific Apple Silicon APFLG negotiation.
+    #[must_use]
+    #[inline]
+    pub const fn with_hardware_apflg_enabled(mut self, enabled: bool) -> Self {
+        self.use_hardware_apflg = self.use_hardware_apflg && enabled;
         self
     }
 }

@@ -137,8 +137,44 @@ pub fn host_features(is_wine: bool) -> HostFeatures {
         | HostFeatures::BMI2
         | HostFeatures::FMA3
         | HostFeatures::RDRAND;
-    features.remove(HostFeatures::AFP);
-    if is_wine && features.contains(HostFeatures::RCPC2) {
+    let is_darwin_wine = is_wine && crate::ntdll::has_wine_unix_lib();
+    if is_darwin_wine {
+        if features.contains(HostFeatures::AFP) {
+            match crate::ntdll::probe_apple_afp() {
+                Some(probe) if probe.active != 0 => {
+                    let msg = alloc::format!(
+                        "ARM64EC Apple AFP active: rpres={} rt={:#x} sig=({:#x},{:#x})",
+                        u8::from(features.contains(HostFeatures::RPRES)),
+                        probe.fpcr_roundtrip,
+                        probe.fpcr_handler,
+                        probe.fpcr_after,
+                    );
+                    crate::ntdll::debug_print(&msg);
+                }
+                Some(probe) => {
+                    features.remove(HostFeatures::AFP);
+                    let msg = alloc::format!(
+                        "ARM64EC Apple AFP inactive: rt={:#x} sig=({:#x},{:#x})",
+                        probe.fpcr_roundtrip,
+                        probe.fpcr_handler,
+                        probe.fpcr_after,
+                    );
+                    crate::ntdll::debug_print(&msg);
+                }
+                None => {
+                    features.remove(HostFeatures::AFP);
+                }
+            }
+        }
+        // Apple Silicon (implementer 0x61) is unaffected by Arm erratum 3877900
+        // (AVOID_LDAPUR) and does not expose Linux's /proc/cpuinfo.
+    } else if is_wine
+        && features.contains(HostFeatures::RCPC2)
+        && !windows_aarch64::has_el1_host_features()
+    {
+        // Hosts supporting the EL1 feature query ABI report real Apple Silicon /
+        // host capabilities directly; avoid falling back to Arm Cortex erratum
+        // 3877900 workarounds when /proc/cpuinfo is absent.
         features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
     }
     features

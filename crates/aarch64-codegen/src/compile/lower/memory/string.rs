@@ -945,11 +945,12 @@ impl LowerCtx<'_, '_, '_> {
         }
         let step = self.element_step(step, access.size())?;
         let value = self.input(value, value_width)?;
-        let value = if [
-            self.emitter.config.flags().pf(),
-            self.emitter.config.flags().af(),
-        ]
-        .contains(&value)
+        let value = if !self.emitter.config.features.has_apple_apflg()
+            && [
+                self.emitter.config.flags().pf(),
+                self.emitter.config.flags().af(),
+            ]
+            .contains(&value)
         {
             let preserved = self.scratch.take()?;
             emit_move(&mut self.emitter.writer, value_width, preserved, value)?;
@@ -1004,7 +1005,7 @@ impl LowerCtx<'_, '_, '_> {
             progress,
         )?;
 
-        self.compare_string_element(size, value, loaded)?;
+        self.compare_string_element(size, value, loaded, false, true)?;
         self.advance_address(address_out, address_width, step)?;
         match address_width {
             Width::W32 => jit!(self.writer();
@@ -1119,7 +1120,11 @@ impl LowerCtx<'_, '_, '_> {
         }
         let step = self.element_step(step, access.size())?;
         let source_value = self.scratch.take()?;
-        let destination_value = self.emitter.config.flags().pf();
+        let destination_value = if self.emitter.config.features.has_apple_apflg() {
+            self.scratch.take()?
+        } else {
+            self.emitter.config.flags().pf()
+        };
         let flag_snapshot =
             if self.emitter.config.string_fault_semantics == StringFaultSemantics::Architectural {
                 let saved = self.vector_scratch.take()?;
@@ -1190,7 +1195,7 @@ impl LowerCtx<'_, '_, '_> {
                 sub X(count_out.index()), X(count_out.index()), 1_i64
             )?,
         }
-        self.compare_string_element(size, source_value, destination_value)?;
+        self.compare_string_element(size, source_value, destination_value, true, true)?;
 
         let exhausted = if control.repeat() == StringRepeat::None {
             None
@@ -1497,7 +1502,64 @@ impl LowerCtx<'_, '_, '_> {
         size: ScalarSize,
         lhs: Gpr,
         rhs: Gpr,
+        clobber_lhs: bool,
+        clobber_rhs: bool,
     ) -> Result<(), CompileError> {
+        if self.emitter.config.features.has_apple_apflg() {
+            let checkpoint = self.scratch.checkpoint();
+            match size {
+                ScalarSize::Byte | ScalarSize::Word => {
+                    let bits = if matches!(size, ScalarSize::Byte) {
+                        8_u8
+                    } else {
+                        16_u8
+                    };
+                    let lhs_s = if clobber_lhs {
+                        lhs
+                    } else {
+                        self.scratch.take()?
+                    };
+                    let rhs_s = if clobber_rhs {
+                        rhs
+                    } else {
+                        self.scratch.take()?
+                    };
+                    let res = self.scratch.take()?;
+                    if bits == 8 {
+                        jit!(self.writer();
+                            sxtb W(lhs_s.index()), W(lhs.index());
+                            sxtb W(rhs_s.index()), W(rhs.index());
+                            subs W(res.index()), W(lhs_s.index()), W(rhs_s.index());
+                            setf8 W(res.index())
+                        )?;
+                    } else {
+                        jit!(self.writer();
+                            sxth W(lhs_s.index()), W(lhs.index());
+                            sxth W(rhs_s.index()), W(rhs.index());
+                            subs W(res.index()), W(lhs_s.index()), W(rhs_s.index());
+                            setf16 W(res.index())
+                        )?;
+                    }
+                    jit!(self.writer();
+                        eor W(lhs_s.index()), W(lhs_s.index()), W(rhs_s.index());
+                        eon W(lhs_s.index()), W(res.index()), W(lhs_s.index())
+                    )?;
+                    self.emitter.writer.emit_word(enc::rmif(
+                        lhs_s.index().into(),
+                        u32::from(bits - 1),
+                        0b0010,
+                    ))?;
+                }
+                ScalarSize::Dword => {
+                    jit!(self.writer(); subs WZR, W(lhs.index()), W(rhs.index()))?;
+                }
+                ScalarSize::Qword => {
+                    jit!(self.writer(); subs XZR, X(lhs.index()), X(rhs.index()))?;
+                }
+            }
+            self.scratch.restore(checkpoint);
+            return Ok(());
+        }
         let pf = self.emitter.config.flags().pf();
         let af = self.emitter.config.flags().af();
         let formula = self.scratch.take()?;
@@ -1533,6 +1595,14 @@ impl LowerCtx<'_, '_, '_> {
         dst: VectorRegister,
         scratch: Gpr,
     ) -> Result<CompiledFlagSnapshot, CompileError> {
+        if self.emitter.config.features.has_apple_apflg() {
+            jit!(self.writer();
+                mrs X(scratch.index()), S3_3_C4_C2_0;
+                ins V(dst.index()).s[2], W(scratch.index())
+            )?;
+            return CompiledFlagSnapshot::new(dst.index())
+                .ok_or(CompileError::InvalidInstruction(self.inst));
+        }
         let pf = self.emitter.config.flags().pf();
         let af = self.emitter.config.flags().af();
         jit!(self.writer();

@@ -73,6 +73,9 @@ impl BackendContext {
             .unwrap_or(4096);
         let in_place_unaligned_tso = host_features.contains(HostFeatures::LSE2)
             && !translation_options.semantics.precise_faults;
+        let hardware_apflg = host_features.contains(
+            HostFeatures::APPLE_APFLG | HostFeatures::FLAGM | HostFeatures::FLAGM2,
+        );
         Self {
             host_features,
             translation_options,
@@ -83,7 +86,11 @@ impl BackendContext {
                 SpinMutex::new(CompilationBuffers::default())
             }),
             tail_templates: SpinMutex::new(crate::compile::TailCompileCache::default()),
-            exceptions: ExceptionTable::new(code_heap_platform, in_place_unaligned_tso),
+            exceptions: ExceptionTable::new(
+                code_heap_platform,
+                in_place_unaligned_tso,
+                hardware_apflg,
+            ),
         }
     }
 

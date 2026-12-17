@@ -122,7 +122,7 @@ impl AllocatedOperand {
     const LATE: u32 = 1 << 24;
     const REGISTER_SHIFT: u32 = 25;
     const REGISTER_MASK: u32 = 0x7f << Self::REGISTER_SHIFT;
-    const IMMEDIATE: u32 = 65;
+    const NO_REGISTER: u32 = 65;
 
     fn pending(value: ValueId, role: OperandRole) -> Self {
         let value = value.raw().get();
@@ -175,7 +175,7 @@ impl AllocatedOperand {
 
     fn assign(&mut self, register: PhysicalRegister) {
         let encoded = if register == PhysicalRegister::NONE {
-            Self::IMMEDIATE
+            Self::NO_REGISTER
         } else {
             u32::from(register.0)
         };
@@ -186,7 +186,7 @@ impl AllocatedOperand {
         let encoded = (self.0 & Self::REGISTER_MASK) >> Self::REGISTER_SHIFT;
         match encoded {
             0 => None,
-            Self::IMMEDIATE => Some(PhysicalRegister::NONE),
+            Self::NO_REGISTER => Some(PhysicalRegister::NONE),
             _ => Some(PhysicalRegister(encoded as u8)),
         }
     }
@@ -239,7 +239,6 @@ pub(super) struct Allocation {
     available_vectors: Vec<u32>,
     spill_bytes: u32,
     input_next: Vec<u32>,
-    first_next: Vec<u32>,
     preferences: Vec<Option<StaticRegister>>,
     static_accesses: Vec<Option<StaticAccess>>,
     static_access_ranges: Vec<(u32, u32)>,
@@ -321,7 +320,6 @@ impl Allocation {
         pool.give_positions(self.available_gprs);
         pool.give_positions(self.available_vectors);
         pool.give_positions(self.input_next);
-        pool.give_positions(self.first_next);
         pool.give_static_registers(self.preferences);
         pool.give_static_accesses(self.static_accesses);
         pool.give_block_ranges(self.static_access_ranges);
@@ -346,14 +344,19 @@ impl Allocation {
         let representatives = layout.representatives();
         let retained_count = layout.instruction_count();
         let flags = bindings.flags();
-        let fixed_gprs = bindings.fixed_gprs().with(flags.pf()).with(flags.af());
+        let hardware_apflg = config.features.has_apple_apflg();
+        let fixed_gprs = if hardware_apflg {
+            bindings.fixed_gprs()
+        } else {
+            bindings.fixed_gprs().with(flags.pf()).with(flags.af())
+        };
         let fixed_vectors = bindings.fixed_vectors();
 
         let OperandInfo {
             ranges,
             allocations,
             next,
-            first_next,
+            first_uses,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -366,6 +369,7 @@ impl Allocation {
             layout,
             bindings,
             config.precise_fault_flags,
+            hardware_apflg,
             pool,
         )?;
         let value_count = superblock.value_count();
@@ -395,7 +399,6 @@ impl Allocation {
             available_vectors,
             spill_bytes: 0,
             input_next: next,
-            first_next,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -404,14 +407,12 @@ impl Allocation {
             live_ins,
             spill_slots: pool.take_spill_slots(),
             current_locations: pool.take_locations(),
-            current_next_uses: pool.take_positions(),
+            current_next_uses: first_uses,
         };
         allocation.spill_slots.clear();
         allocation
             .current_locations
             .resize(value_count, PackedLocation::NONE);
-        allocation.current_next_uses.clear();
-        allocation.current_next_uses.resize(value_count, 0);
         allocation.input_ranges = ranges;
         allocation.allocated_operands = allocations;
         Ok(allocation)
@@ -461,7 +462,6 @@ impl Allocation {
             available_vectors,
             spill_bytes,
             input_next,
-            first_next,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -492,7 +492,6 @@ impl Allocation {
             input_ranges,
             allocated_operands,
             input_next,
-            first_next,
             block,
             config,
             current_locations,
@@ -556,11 +555,8 @@ impl Allocation {
         self.allocated_operands
             .get(start..end)?
             .iter()
-            .position(|&input| input.value() == value)
-            .and_then(|index| self.allocated_operands.get(start + index))
-            .copied()
-            .and_then(AllocatedOperand::register)
-            .and_then(PhysicalRegister::get)
+            .find(|input| input.value() == value)
+            .and_then(|&input| self.operand_location(input))
     }
 
     #[inline]
@@ -577,16 +573,15 @@ impl Allocation {
         if let Some(&operand) = allocated.get(hint)
             && operand.value() == value
         {
-            return Some((self.operand_location(representatives, operand), hint + 1));
+            return Some((self.operand_location(operand), hint + 1));
         }
-        self.input_location_slow(representatives, allocated, value, hint)
+        self.input_location_slow(allocated, value, hint)
     }
 
     #[cold]
     #[inline(never)]
     fn input_location_slow(
         &self,
-        representatives: &[ValueId],
         allocated: &[AllocatedOperand],
         value: ValueId,
         hint: usize,
@@ -596,27 +591,21 @@ impl Allocation {
             .position(|operand| operand.value() == value)?;
         let operand = allocated[index];
         let next_hint = if index >= hint { index + 1 } else { hint };
-        Some((self.operand_location(representatives, operand), next_hint))
+        Some((self.operand_location(operand), next_hint))
     }
 
-    fn operand_location(
-        &self,
-        representatives: &[ValueId],
-        operand: AllocatedOperand,
-    ) -> Option<Location> {
-        operand
-            .register()
-            .and_then(PhysicalRegister::get)
-            .or_else(|| {
-                operand.is_recovery().then(|| {
-                    let value = super::selection::representative(representatives, operand.value());
-                    self.spill_slots
-                        .get(value.index())
-                        .copied()
-                        .flatten()
-                        .map(Location::Spill)
-                })?
-            })
+    fn operand_location(&self, operand: AllocatedOperand) -> Option<Location> {
+        match operand.register()? {
+            // Selected inputs already refer to their storage values.
+            // Immediates are recreated on demand and never own a spill slot.
+            PhysicalRegister::NONE => self
+                .spill_slots
+                .get(operand.value().index())
+                .copied()
+                .flatten()
+                .map(Location::Spill),
+            register => register.get(),
+        }
     }
 
     pub(super) fn moves_before(
@@ -807,7 +796,6 @@ struct AllocationState<'a> {
     representatives: &'a [ValueId],
     current_locations: &'a mut [PackedLocation],
     input_next: &'a mut Vec<u32>,
-    first_next: &'a mut Vec<u32>,
     current_inst: Option<aarch64_ir::InstId>,
     current_position: usize,
     protected_gprs: RegisterSet<GprClass>,
@@ -1010,11 +998,7 @@ impl AllocationState<'_> {
 
     #[inline]
     fn record_result(&mut self, result: ValueId) {
-        let storage = super::selection::representative(self.representatives, result);
-        if storage == result {
-            self.next_uses[storage.index()] = self.first_next[storage.index()];
-        }
-        self.result_locations[result.index()] = self.current_locations[storage.index()];
+        self.result_locations[result.index()] = self.current_locations[result.index()];
     }
 
     fn record_terminator_value(&mut self, value: ValueId) {
@@ -1093,6 +1077,7 @@ struct BlockAllocator<'a> {
     gprs: &'a mut RegisterFile<GprClass>,
     vectors: &'a mut RegisterFile<VectorClass>,
     native_flags: super::NativeFlags,
+    hardware_apflg: bool,
     available_gprs: &'a mut [u32],
     available_vectors: &'a mut [u32],
     live_ins: &'a [(StaticRegister, ValueId)],
@@ -1109,7 +1094,6 @@ impl<'a> BlockAllocator<'a> {
         input_ranges: &'a [IndexRange],
         allocated_operands: &'a mut [AllocatedOperand],
         input_next: &'a mut Vec<u32>,
-        first_next: &'a mut Vec<u32>,
         block: BlockId,
         config: CompileConfig,
         current_locations: &'a mut [PackedLocation],
@@ -1138,7 +1122,6 @@ impl<'a> BlockAllocator<'a> {
                 representatives,
                 current_locations,
                 input_next,
-                first_next,
                 current_inst: None,
                 current_position: 0,
                 protected_gprs: RegisterSet::EMPTY,
@@ -1156,7 +1139,7 @@ impl<'a> BlockAllocator<'a> {
                 preferences,
                 static_accesses,
                 block_static_accesses,
-                fault_flag_gprs: if config.precise_fault_flags {
+                fault_flag_gprs: if config.precise_fault_flags || config.features.has_apple_apflg() {
                     RegisterSet::EMPTY
                 } else {
                     RegisterSet::EMPTY
@@ -1167,6 +1150,7 @@ impl<'a> BlockAllocator<'a> {
             gprs,
             vectors,
             native_flags: config.flags(),
+            hardware_apflg: config.features.has_apple_apflg(),
             available_gprs,
             available_vectors,
             live_ins,
@@ -1203,7 +1187,8 @@ impl<'a> BlockAllocator<'a> {
             let (input_start, input_end) = self.input_range(position)?;
             let props = instruction.properties();
             let mut protected_gprs = RegisterSet::EMPTY;
-            if props.contains(OpProperties::MAY_FAULT)
+            if !self.hardware_apflg
+                && props.contains(OpProperties::MAY_FAULT)
                 && let Some(flags) = self.superblock.instruction_recovery_flags(instruction)
             {
                 let native_mask = flags.native_mask();
@@ -1271,7 +1256,7 @@ impl<'a> BlockAllocator<'a> {
                     let packed = current_locations[value.index()];
                     let register = if let Some(register) = packed.physical_register() {
                         register
-                    } else if (allocation.is_recovery() && packed.is_spill())
+                    } else if packed.is_spill()
                         || all_values
                             .get(value.index())
                             .is_some_and(|record| record.is_immediate())
@@ -1381,27 +1366,23 @@ impl<'a> BlockAllocator<'a> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Result<(), CompileError> {
-        let storage = super::selection::representative(self.state.representatives, value);
         let record = *all_values
-            .get(storage.index())
-            .ok_or(CompileError::InvalidValue(storage))?;
-        let value_is_immediate = if storage == value {
-            instruction.opcode() == Opcode::Immediate
-        } else {
-            record.is_immediate()
-        };
+            .get(value.index())
+            .ok_or(CompileError::InvalidValue(value))?;
+        debug_assert!(!record.is_alias());
+        let value_is_immediate = instruction.opcode() == Opcode::Immediate;
         let ty = record.ty();
         if GprClass::accepts(ty) {
             self.gprs.allocate_value(
                 &mut self.state,
-                storage,
+                value,
                 inst,
                 instruction,
                 result_index,
                 value_is_immediate,
             )
         } else if VectorClass::accepts(ty) {
-            self.allocate_vector_value(storage, inst, instruction, result_index, value_is_immediate)
+            self.allocate_vector_value(value, inst, instruction, result_index, value_is_immediate)
         } else {
             Ok(())
         }
@@ -1631,7 +1612,7 @@ mod tests {
     fn recovery_operand_inherits_late_from_same_instruction_input() {
         let value = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
         let mut allocations = Vec::new();
-        let mut last_inputs = [(0_u32, 0_u32); 1];
+        let mut last_inputs = [0_u32; 1];
         {
             let mut operands = InstructionOperands::new(&mut allocations, &mut last_inputs);
             operands.push(value, OperandRole::input(true));

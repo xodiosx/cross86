@@ -113,6 +113,11 @@ define_host_features! {
     FMA3             = 1 << 33;  // x86 FMA3 lowering available
     FP16             = 1 << 34;  // FEAT_FP16 vector arithmetic → x86 F16C
     RDSEED           = 1 << 35;  // x86 RDSEED available to the guest
+    JSCVT            = 1 << 38;  // FEAT_JSCVT (FJCVTZS)
+    SME              = 1 << 39;  // FEAT_SME (Apple M4+ matrix extension)
+    HARDWARE_TSO     = 1 << 40;  // Hardware x86-TSO active (ACTLR_EL1[1] / prctl)
+    APPLE_APFLG      = 1 << 41;  // Apple hardware NZCV[27:26] PF/AF (ACTLR_EL1[4])
+    APPLE_AFPCR      = 1 << 42;  // Apple M1/M2 private AFPCR_EL0 (S3_6_c15_c2_5)
 }
 
 impl HostFeatures {

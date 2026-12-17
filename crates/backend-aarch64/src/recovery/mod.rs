@@ -127,6 +127,7 @@ impl RecoveryBlock {
         point: RecoveryStatepoint,
         machine: &S,
         context: &mut GuestContext,
+        hardware_apflg: bool,
     ) -> Result<FaultSite, RecoveryError> {
         let flags = point
             .flags(&self.tail)
@@ -134,6 +135,7 @@ impl RecoveryBlock {
         RecoveryReader {
             machine,
             tail: &self.tail,
+            hardware_apflg,
         }
         .apply(
             flags,
@@ -166,6 +168,7 @@ impl RecoveryBlock {
         host_pc: u64,
         machine: &S,
         context: &mut GuestContext,
+        hardware_apflg: bool,
     ) -> Result<Option<SignalSite>, RecoveryError> {
         let Some(logical) = self.layout().pc_to_logical(host_pc) else {
             return Ok(None);
@@ -183,6 +186,7 @@ impl RecoveryBlock {
                 RecoveryReader {
                     machine,
                     tail: &self.tail,
+                    hardware_apflg,
                 }
                 .apply(
                     CompiledFlags::Native {
@@ -232,6 +236,7 @@ impl RecoveryBlock {
         RecoveryReader {
             machine,
             tail: &self.tail,
+            hardware_apflg,
         }
         .apply(
             flags,
@@ -514,6 +519,7 @@ impl GuestOffset {
 struct RecoveryReader<'a, S> {
     machine: &'a S,
     tail: &'a RecoveryTail,
+    hardware_apflg: bool,
 }
 
 impl<S: MachineState> RecoveryReader<'_, S> {

@@ -406,21 +406,29 @@ impl LowerCtx<'_, '_, '_> {
         let ty = self.value_type(result)?;
         let width = width(ty)?;
         let (dst, spill) = self.output(result)?;
-        let base = self.input(base, width)?;
+        let src = self.input(base, width)?;
         let offset = self.aux() as i64;
         if offset == 0 {
-            emit_move(self.writer(), width, dst, base)?;
+            // Canceling offsets still write the W register and clear its upper half.
+            if ty == Type::I32
+                && dst == src
+                && !super::has_zero_upper(self.emitter.superblock, base)?
+            {
+                jit!(self.writer(); mov W(dst.index()), W(src.index()))?;
+            } else {
+                emit_move(self.writer(), width, dst, src)?;
+            }
         } else if let Some((op, offset)) = AluOp::Add.select_immediate(width, offset) {
             emit_binary(
                 self.writer(),
                 op,
                 width,
                 dst,
-                base,
+                src,
                 Operand::Immediate(offset),
             )?;
         } else {
-            let constant = if dst == base {
+            let constant = if dst == src {
                 self.scratch.take()?
             } else {
                 dst
@@ -431,7 +439,7 @@ impl LowerCtx<'_, '_, '_> {
                 AluOp::Add,
                 width,
                 dst,
-                base,
+                src,
                 Operand::Register(constant),
             )?;
         }
@@ -509,6 +517,9 @@ impl LowerCtx<'_, '_, '_> {
             Width::X64
         };
         if size.bits() < 32 {
+            if self.emitter.config.features.has_apple_apflg() {
+                return self.native_narrow_nzcv_apflg(op, lhs, rhs, size.bits());
+            }
             let shift = i64::from(32 - size.bits());
             let mask = (1_u64 << size.bits()) - 1;
             let same_input = lhs == rhs;
@@ -610,6 +621,131 @@ impl LowerCtx<'_, '_, '_> {
             None => (op, Operand::Register(self.input(rhs, width)?)),
         };
         emit_nzcv(&mut self.emitter.writer, op, width, lhs, rhs).map_err(Into::into)
+    }
+
+    fn native_narrow_nzcv_apflg(
+        &mut self,
+        op: AluOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        bits: u8,
+    ) -> Result<(), CompileError> {
+        let checkpoint = self.scratch.checkpoint();
+        let same_input = lhs == rhs;
+        let mask = (1_u64 << bits) - 1;
+        match op {
+            AluOp::And => {
+                let work = if same_input {
+                    let lhs = self.gpr_input(lhs, Width::W32)?;
+                    let dst = if lhs.is_temporary() {
+                        lhs.register()
+                    } else {
+                        self.scratch.take()?
+                    };
+                    emit_sign_extend_narrow(self.writer(), dst, lhs.register(), bits)?;
+                    dst
+                } else if let Some(rhs_imm) = immediate(self.emitter.superblock, rhs) {
+                    let masked = (rhs_imm as u64 & mask) as i64;
+                    if masked == 0 {
+                        jit!(self.writer(); ands WZR, WZR, WZR)?;
+                        self.scratch.restore(checkpoint);
+                        return Ok(());
+                    }
+                    let lhs = self.gpr_input(lhs, Width::W32)?;
+                    let dst = if lhs.is_temporary() {
+                        lhs.register()
+                    } else {
+                        self.scratch.take()?
+                    };
+                    if let Some((AluOp::And, encoded)) =
+                        AluOp::And.select_immediate(Width::W32, masked)
+                    {
+                        emit_binary(
+                            self.writer(),
+                            AluOp::And,
+                            Width::W32,
+                            dst,
+                            lhs.register(),
+                            Operand::Immediate(encoded),
+                        )?;
+                    } else {
+                        let rhs = self.input(rhs, Width::W32)?;
+                        jit!(self.writer(); and W(dst.index()), W(lhs.register().index()), W(rhs.index()))?;
+                    }
+                    emit_sign_extend_narrow(self.writer(), dst, dst, bits)?;
+                    dst
+                } else {
+                    let lhs = self.gpr_input(lhs, Width::W32)?;
+                    let rhs = self.gpr_input(rhs, Width::W32)?;
+                    let dst = if lhs.is_temporary() {
+                        lhs.register()
+                    } else if rhs.is_temporary() {
+                        rhs.register()
+                    } else {
+                        self.scratch.take()?
+                    };
+                    jit!(self.writer(); and W(dst.index()), W(lhs.register().index()), W(rhs.register().index()))?;
+                    emit_sign_extend_narrow(self.writer(), dst, dst, bits)?;
+                    dst
+                };
+                jit!(self.writer(); ands WZR, W(work.index()), W(work.index()))?;
+            }
+            AluOp::Sub if same_input => {
+                jit!(self.writer(); subs WZR, WZR, WZR)?;
+            }
+            AluOp::Add if same_input => {
+                let lhs = self.gpr_input(lhs, Width::W32)?;
+                let lhs_s = if lhs.is_temporary() {
+                    lhs.register()
+                } else {
+                    self.scratch.take()?
+                };
+                let res = self.scratch.take()?;
+                emit_sign_extend_narrow(self.writer(), lhs_s, lhs.register(), bits)?;
+                jit!(self.writer(); adds W(res.index()), W(lhs_s.index()), W(lhs_s.index()))?;
+                emit_setf_narrow(self.writer(), res, bits)?;
+                self.emitter
+                    .writer
+                    .emit_word(enc::rmif(res.index().into(), u32::from(bits - 1), 0b0010))?;
+            }
+            AluOp::Add | AluOp::Sub => {
+                let lhs = self.gpr_input(lhs, Width::W32)?;
+                let rhs = self.gpr_input(rhs, Width::W32)?;
+                let lhs_s = if lhs.is_temporary() {
+                    lhs.register()
+                } else {
+                    self.scratch.take()?
+                };
+                let rhs_s = if rhs.is_temporary() {
+                    rhs.register()
+                } else {
+                    self.scratch.take()?
+                };
+                let res = self.scratch.take()?;
+                emit_sign_extend_narrow(self.writer(), lhs_s, lhs.register(), bits)?;
+                emit_sign_extend_narrow(self.writer(), rhs_s, rhs.register(), bits)?;
+                if op == AluOp::Add {
+                    jit!(self.writer(); adds W(res.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+                } else {
+                    jit!(self.writer(); subs W(res.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+                }
+                emit_setf_narrow(self.writer(), res, bits)?;
+                jit!(self.writer(); eor W(lhs_s.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+                if op == AluOp::Add {
+                    jit!(self.writer(); eor W(lhs_s.index()), W(lhs_s.index()), W(res.index()))?;
+                } else {
+                    jit!(self.writer(); eon W(lhs_s.index()), W(res.index()), W(lhs_s.index()))?;
+                }
+                self.emitter.writer.emit_word(enc::rmif(
+                    lhs_s.index().into(),
+                    u32::from(bits - 1),
+                    0b0010,
+                ))?;
+            }
+            _ => unreachable!("native NZCV supports add, sub, and test"),
+        }
+        self.scratch.restore(checkpoint);
+        Ok(())
     }
 
     pub(in crate::compile::lower) fn native_zero_test(
@@ -736,6 +872,50 @@ impl LowerCtx<'_, '_, '_> {
             Type::I16 => 16_u8,
             _ => return Err(CompileError::UnsupportedType(ty)),
         };
+        if self.emitter.config.features.has_apple_apflg() {
+            if subtract && lhs == rhs {
+                let (dst, spill) = self.output_or_scratch(result)?;
+                jit!(self.writer(); sbcs W(dst.index()), WZR, WZR)?;
+                canonicalize(&mut self.emitter.writer, dst, Width::W32, ty)?;
+                return self.finish(dst, spill);
+            }
+            let lhs = self.gpr_input(lhs, Width::W32)?;
+            let rhs = self.gpr_input(rhs, Width::W32)?;
+            let lhs_register = lhs.register();
+            let rhs_register = rhs.register();
+            let (dst, spill) = self.output_or_scratch(result)?;
+            debug_assert_ne!(dst, lhs_register, "late lhs must not alias the result");
+            debug_assert_ne!(dst, rhs_register, "late rhs must not alias the result");
+            let lhs_s = if lhs.is_temporary() {
+                lhs_register
+            } else {
+                self.scratch.take()?
+            };
+            let rhs_s = if rhs.is_temporary() {
+                rhs_register
+            } else {
+                self.scratch.take()?
+            };
+            emit_sign_extend_narrow(self.writer(), lhs_s, lhs_register, bits)?;
+            emit_sign_extend_narrow(self.writer(), rhs_s, rhs_register, bits)?;
+            if subtract {
+                jit!(self.writer(); sbcs W(dst.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+            } else {
+                jit!(self.writer(); adcs W(dst.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+            }
+            emit_setf_narrow(self.writer(), dst, bits)?;
+            jit!(self.writer();
+                eor W(lhs_s.index()), W(lhs_s.index()), W(rhs_s.index());
+                eon W(lhs_s.index()), W(dst.index()), W(lhs_s.index())
+            )?;
+            self.emitter.writer.emit_word(enc::rmif(
+                lhs_s.index().into(),
+                u32::from(bits - 1),
+                0b0010,
+            ))?;
+            canonicalize(&mut self.emitter.writer, dst, Width::W32, ty)?;
+            return self.finish(dst, spill);
+        }
         if subtract && lhs == rhs {
             let (dst, spill) = self.output_or_scratch(result)?;
             let flags = self.emitter.config.flags();
@@ -844,6 +1024,43 @@ impl LowerCtx<'_, '_, '_> {
             Type::I16 => 16_u8,
             _ => return Err(CompileError::UnsupportedType(ty)),
         };
+        if self.emitter.config.features.has_apple_apflg() {
+            let checkpoint = self.scratch.checkpoint();
+            let lhs = self.gpr_input(lhs, Width::W32)?;
+            let rhs = self.gpr_input(rhs, Width::W32)?;
+            let lhs_s = if lhs.is_temporary() {
+                lhs.register()
+            } else {
+                self.scratch.take()?
+            };
+            let rhs_s = if rhs.is_temporary() {
+                rhs.register()
+            } else {
+                self.scratch.take()?
+            };
+            let res = self.scratch.take()?;
+            emit_sign_extend_narrow(self.writer(), lhs_s, lhs.register(), bits)?;
+            emit_sign_extend_narrow(self.writer(), rhs_s, rhs.register(), bits)?;
+            if subtract {
+                jit!(self.writer(); sbcs W(res.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+            } else {
+                jit!(self.writer(); adcs W(res.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+            }
+            emit_setf_narrow(self.writer(), res, bits)?;
+            jit!(self.writer(); eor W(lhs_s.index()), W(lhs_s.index()), W(rhs_s.index()))?;
+            if subtract {
+                jit!(self.writer(); eon W(lhs_s.index()), W(res.index()), W(lhs_s.index()))?;
+            } else {
+                jit!(self.writer(); eor W(lhs_s.index()), W(lhs_s.index()), W(res.index()))?;
+            }
+            self.emitter.writer.emit_word(enc::rmif(
+                lhs_s.index().into(),
+                u32::from(bits - 1),
+                0b0010,
+            ))?;
+            self.scratch.restore(checkpoint);
+            return Ok(());
+        }
         let lhs_value = lhs;
         let lhs = self.input(lhs, Width::W32)?;
         let rhs = self.input(rhs, Width::W32)?;
@@ -1010,6 +1227,33 @@ impl LowerCtx<'_, '_, '_> {
         canonicalize(&mut self.emitter.writer, dst, width, ty)?;
         self.finish(dst, spill)
     }
+}
+
+fn emit_sign_extend_narrow(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    dst: crate::Gpr,
+    src: crate::Gpr,
+    bits: u8,
+) -> Result<(), CompileError> {
+    match bits {
+        8 => jit!(writer; sxtb W(dst.index()), W(src.index()))?,
+        16 => jit!(writer; sxth W(dst.index()), W(src.index()))?,
+        _ => return Err(CompileError::UnsupportedType(Type::I32)),
+    }
+    Ok(())
+}
+
+fn emit_setf_narrow(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    value: crate::Gpr,
+    bits: u8,
+) -> Result<(), CompileError> {
+    match bits {
+        8 => jit!(writer; setf8 W(value.index()))?,
+        16 => jit!(writer; setf16 W(value.index()))?,
+        _ => return Err(CompileError::UnsupportedType(Type::I32)),
+    }
+    Ok(())
 }
 
 fn emit_mul_low(

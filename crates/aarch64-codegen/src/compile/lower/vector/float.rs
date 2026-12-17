@@ -25,6 +25,7 @@ impl LowerCtx<'_, '_, '_> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(size, &[lhs, rhs], u8::MAX)?;
         let work = self.vector_scratch.take()?;
 
         if self.emitter.config.features.contains(Aarch64Features::FCMA) {
@@ -78,6 +79,7 @@ impl LowerCtx<'_, '_, '_> {
         }
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], u8::MAX)?;
         match operation.kind() {
             FpBinaryKind::Add => self.emit_fp_vector(result, |writer, dst| {
                 match operation.size() {
@@ -134,6 +136,7 @@ impl LowerCtx<'_, '_, '_> {
 
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], source_mask)?;
         let needs_mask = source_mask != lane_mask;
         let scratch = if needs_mask || destination_mask != lane_mask {
             Some(self.vector_scratch.take()?)
@@ -164,13 +167,19 @@ impl LowerCtx<'_, '_, '_> {
                 select_fp_broadcast_pair(self.emitter.superblock, lhs, rhs, operation.size());
             let lhs_reg = self.input_vector(sel_lhs)?;
             let rhs_reg = self.input_vector(sel_rhs)?;
+            let (vec, elem, lane) = match matched {
+                Some((true, lane)) => (rhs_reg, lhs_reg, Some(lane)),
+                Some((false, lane)) => (lhs_reg, rhs_reg, Some(lane)),
+                None => (lhs_reg, rhs_reg, None),
+            };
+            if let Some(lane) = lane {
+                self.check_fp_inputs(operation.size(), &[vec], u8::MAX)?;
+                self.check_fp_inputs(operation.size(), &[elem], 1 << lane)?;
+            } else {
+                self.check_fp_inputs(operation.size(), &[vec, elem], u8::MAX)?;
+            }
             return self.emit_fp_vector(result, |writer, dst| {
-                if let Some((lhs_is_broadcast, lane)) = matched {
-                    let (vec, elem) = if lhs_is_broadcast {
-                        (rhs_reg, lhs_reg)
-                    } else {
-                        (lhs_reg, rhs_reg)
-                    };
+                if let Some(lane) = lane {
                     let sz = u32::from(operation.size() == FpSize::F64);
                     writer.emit_word(enc::fmul_elem(
                         1,
@@ -182,12 +191,18 @@ impl LowerCtx<'_, '_, '_> {
                     ))?;
                     Ok(())
                 } else {
-                    emit_packed(writer, operation, dst, lhs_reg, rhs_reg)
+                    emit_packed(writer, operation, dst, vec, elem)
                 }
             });
         }
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        let lanes = if operation.form() == FpBinaryForm::Packed {
+            u8::MAX
+        } else {
+            1
+        };
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], lanes)?;
         let afp = self.emitter.config.features.contains(Aarch64Features::AFP);
         match operation.form() {
             FpBinaryForm::Packed
@@ -202,18 +217,26 @@ impl LowerCtx<'_, '_, '_> {
                 emit_packed(writer, operation, dst, lhs, rhs)
             }),
             FpBinaryForm::Scalar => {
-                if self.can_write_scalar_zero_upper(
-                    result,
-                    lhs_value,
-                    operation.size(),
-                    afp.then_some(lhs_value),
-                ) {
+                if afp {
+                    // Under FEAT_AFP (FPCR.AH=1, FPCR.NEP=1), 2-source scalar FP
+                    // instructions (fadd/fsub/fmul/fdiv/fmin/fmax) copy upper
+                    // lanes [127:32]/[127:64] directly from Vn (lhs) into Vd,
+                    // eliminating scalar scratch + INS for every x86 scalar op.
+                    if self.needed(result) {
+                        let (dst, spill) = self.output_vector(result)?;
+                        emit_scalar(self.writer(), operation, dst, lhs, rhs, true)?;
+                        return self.finish_vector(dst, spill);
+                    }
+                    let scalar = self.vector_scratch.take()?;
+                    return emit_scalar(self.writer(), operation, scalar, lhs, rhs, true);
+                }
+                if self.can_write_scalar_zero_upper(result, lhs_value, operation.size(), None) {
                     let (dst, spill) = self.output_vector(result)?;
-                    emit_scalar(self.writer(), operation, dst, lhs, rhs, afp)?;
+                    emit_scalar(self.writer(), operation, dst, lhs, rhs, false)?;
                     return self.finish_vector(dst, spill);
                 }
                 let scalar = self.vector_scratch.take()?;
-                emit_scalar(self.writer(), operation, scalar, lhs, rhs, afp)?;
+                emit_scalar(self.writer(), operation, scalar, lhs, rhs, false)?;
                 if !self.needed(result) {
                     return Ok(());
                 }
@@ -229,6 +252,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(size, &[input], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             emit_packed_sqrt(writer, size, dst, input)
         })
@@ -246,6 +270,7 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
         let (dst, spill) = self.output_vector(result)?;
+        let afp = self.emitter.config.features.contains(Aarch64Features::AFP);
         let step = (!self
             .emitter
             .config
@@ -253,10 +278,17 @@ impl LowerCtx<'_, '_, '_> {
             .contains(Aarch64Features::RPRES))
         .then(|| self.vector_scratch.take())
         .transpose()?;
-        let saved_fpsr = self.scratch.take()?;
-        jit!(self.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+        // Under FEAT_AFP (FPCR.AH=1) + FEAT_RPRES (single-instruction FRECPE/FRSQRTE),
+        // ARMv8.7 guarantees FRECPE/FRSQRTE do not update FPSR cumulative exception flags.
+        let guard_fpsr = !(afp && step.is_none());
+        let saved_fpsr = guard_fpsr.then(|| self.scratch.take()).transpose()?;
+        if let Some(saved) = saved_fpsr {
+            jit!(self.writer(); mrs X(saved.index()), S3_3_C4_C4_1)?;
+        }
         emit_vector_estimate(self.writer(), kind, dst, input, step)?;
-        jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+        if let Some(saved) = saved_fpsr {
+            jit!(self.writer(); msr S3_3_C4_C4_1, X(saved.index()))?;
+        }
         self.finish_vector(dst, spill)
     }
 
@@ -268,6 +300,14 @@ impl LowerCtx<'_, '_, '_> {
         let half =
             VectorHalf::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(
+            FpSize::F32,
+            &[input],
+            match half {
+                VectorHalf::Lower => 3,
+                VectorHalf::Upper => 12,
+            },
+        )?;
         self.emit_fp_vector(result, |writer, dst| match half {
             VectorHalf::Lower => {
                 jit!(writer; fcvtl V(dst.index()).d2, V(input.index()).s2)?;
@@ -286,6 +326,7 @@ impl LowerCtx<'_, '_, '_> {
         input: ValueId,
     ) -> Result<(), CompileError> {
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(FpSize::F64, &[input], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             jit!(writer; fcvtn V(dst.index()).s2, V(input.index()).d2)?;
             Ok(())
@@ -300,6 +341,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let lower = self.input_vector(lower)?;
         let upper = self.input_vector(upper)?;
+        self.check_fp_inputs(FpSize::F64, &[lower, upper], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             jit!(writer;
                 fcvtn V(dst.index()).s2, V(lower.index()).d2
@@ -413,6 +455,12 @@ impl LowerCtx<'_, '_, '_> {
             Some((false, lane)) => (raw_lhs, raw_rhs, Some(lane)),
             None => (raw_lhs, raw_rhs, None),
         };
+        self.check_fp_inputs(operation.size(), &[lhs, addend], u8::MAX)?;
+        self.check_fp_inputs(
+            operation.size(),
+            &[rhs],
+            broadcast_lane.map_or(u8::MAX, |lane| 1 << lane),
+        )?;
         let sign_mask = matches!(
             operation.kind(),
             FpFmaKind::MulAddSub | FpFmaKind::MulSubAdd
@@ -513,6 +561,12 @@ impl LowerCtx<'_, '_, '_> {
             (results[0], [lower_lhs, lower_rhs, lower_addend], lower_lane),
             (results[1], [upper_lhs, upper_rhs, upper_addend], upper_lane),
         ] {
+            self.check_fp_inputs(operation.size(), &[lhs, addend], u8::MAX)?;
+            self.check_fp_inputs(
+                operation.size(),
+                &[rhs],
+                lane.map_or(u8::MAX, |lane| 1 << lane),
+            )?;
             let checkpoint = self.vector_scratch.checkpoint();
             let needed = self.needed(result);
             let (dst, spill) = if needed {
@@ -572,12 +626,21 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let addend = self.input_vector(addend)?;
-        if self.can_write_scalar_zero_upper(
-            result,
-            merge,
-            operation.size(),
-            afp.then_some(addend_value),
-        ) {
+        self.check_fp_inputs(operation.size(), &[lhs, rhs, addend], 1)?;
+        // Under FEAT_AFP (FPCR.NEP=1), 3-source scalar FMA (fmadd/fmsub/fnmadd/fnmsub)
+        // copies upper lanes directly from Va (addend) into Vd.
+        let nep_matches_addend = afp
+            && self.needed(result)
+            && self.emitter.superblock.resolve_alias(merge)
+                == self.emitter.superblock.resolve_alias(addend_value);
+        if nep_matches_addend
+            || self.can_write_scalar_zero_upper(
+                result,
+                merge,
+                operation.size(),
+                afp.then_some(addend_value),
+            )
+        {
             let (dst, spill) = self.output_vector(result)?;
             emit_scalar_fma(self.writer(), operation, dst, lhs, rhs, addend)?;
             return self.finish_vector(dst, spill);
@@ -600,6 +663,7 @@ impl LowerCtx<'_, '_, '_> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input_value = input;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(size, &[input], 1)?;
         if self.try_scalar_dest_zero_upper(
             result,
             merge,
@@ -608,6 +672,25 @@ impl LowerCtx<'_, '_, '_> {
             |ctx, dst| emit_scalar_sqrt(&mut ctx.emitter.writer, size, dst, input),
         )? {
             return Ok(());
+        }
+        // Under FEAT_AFP (FPCR.NEP=1), 1-source scalar fsqrt preserves upper lanes
+        // of Vd directly. If dst already holds merge (or doesn't alias input), skip INS.
+        if self.emitter.config.features.contains(Aarch64Features::AFP) && self.needed(result) {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg {
+                emit_scalar_sqrt(&mut self.emitter.writer, size, dst, input)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            if dst != input {
+                emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                emit_scalar_sqrt(&mut self.emitter.writer, size, dst, input)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
         }
         let scalar = self.vector_scratch.take()?;
         emit_scalar_sqrt(&mut self.emitter.writer, size, scalar, input)?;
@@ -639,6 +722,7 @@ impl LowerCtx<'_, '_, '_> {
             .contains(Aarch64Features::RPRES))
         .then(|| self.vector_scratch.take())
         .transpose()?;
+        let guard_fpsr = !(afp && step.is_none());
         if !(afp && step.is_some())
             && self.try_scalar_dest_zero_upper(
                 result,
@@ -646,21 +730,43 @@ impl LowerCtx<'_, '_, '_> {
                 FpSize::F32,
                 Some((input_value, input)),
                 |ctx, dst| {
-                    let saved_fpsr = ctx.scratch.take()?;
-                    jit!(ctx.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+                    let saved_fpsr = guard_fpsr.then(|| ctx.scratch.take()).transpose()?;
+                    if let Some(saved) = saved_fpsr {
+                        jit!(ctx.writer(); mrs X(saved.index()), S3_3_C4_C4_1)?;
+                    }
                     emit_scalar_estimate(ctx.writer(), kind, dst, input, step)?;
-                    jit!(ctx.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+                    if let Some(saved) = saved_fpsr {
+                        jit!(ctx.writer(); msr S3_3_C4_C4_1, X(saved.index()))?;
+                    }
                     Ok(())
                 },
             )?
         {
             return Ok(());
         }
+        if afp && step.is_none() {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg || dst != input {
+                if dst != merge_reg {
+                    emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                }
+                emit_scalar_estimate(self.writer(), kind, dst, input, None)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
+        }
         let scalar = self.vector_scratch.take()?;
-        let saved_fpsr = self.scratch.take()?;
-        jit!(self.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+        let saved_fpsr = guard_fpsr.then(|| self.scratch.take()).transpose()?;
+        if let Some(saved) = saved_fpsr {
+            jit!(self.writer(); mrs X(saved.index()), S3_3_C4_C4_1)?;
+        }
         emit_scalar_estimate(self.writer(), kind, scalar, input, step)?;
-        jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+        if let Some(saved) = saved_fpsr {
+            jit!(self.writer(); msr S3_3_C4_C4_1, X(saved.index()))?;
+        }
         let merge = self.input_vector(merge)?;
         self.insert_scalar(result, merge, scalar, FpSize::F32)
     }
@@ -701,6 +807,22 @@ impl LowerCtx<'_, '_, '_> {
         )? {
             return Ok(());
         }
+        // Under FEAT_AFP (FPCR.NEP=1), 1-source scalar FRINT* preserves upper
+        // lanes from Vd directly without a scratch register or INS merge.
+        if self.emitter.config.features.contains(Aarch64Features::AFP) && self.needed(result) {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg || dst != input {
+                if dst != merge_reg {
+                    emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                }
+                self.emit_round(operation, RoundForm::Scalar, dst, input)?;
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
+        }
         let scalar = self.vector_scratch.take()?;
         self.emit_round(operation, RoundForm::Scalar, scalar, input)?;
         if !self.needed(result) {
@@ -717,10 +839,11 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation =
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !self.needed(result) {
-            return Ok(());
-        }
         let input = self.input_vector(input)?;
+        if !self.needed(result) {
+            let dst = self.vector_scratch.take()?;
+            return self.emit_vector_fp_to_signed(operation, dst, input);
+        }
         let (dst, spill) = self.output_vector(result)?;
         let source = if dst == input {
             let source = self.vector_scratch.take()?;
@@ -743,9 +866,6 @@ impl LowerCtx<'_, '_, '_> {
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if operation.size() != FpSize::F64 {
             return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        if !self.needed(result) {
-            return Ok(());
         }
         let lower = self.input_vector(lower)?;
         let upper = self.input_vector(upper)?;
@@ -771,10 +891,11 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let target =
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !self.needed(result) {
-            return Ok(());
-        }
         let input = self.input_vector(input)?;
+        if !self.needed(result) {
+            let dst = self.vector_scratch.take()?;
+            return self.emit_vector_signed_to_fp(target, dst, input);
+        }
         let (dst, spill) = self.output_vector(result)?;
         self.emit_vector_signed_to_fp(target, dst, input)?;
         self.finish_vector(dst, spill)
@@ -786,34 +907,25 @@ impl LowerCtx<'_, '_, '_> {
         upper: ValueId,
         input: ValueId,
     ) -> Result<(), CompileError> {
-        let target =
-            FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if target != FpSize::F64 {
+        if FpSize::decode(self.aux()) != Some(FpSize::F64) {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
         if !self.needed(lower) && !self.needed(upper) {
             return Ok(());
         }
         let input = self.input_vector(input)?;
-        let lower_needed = self.needed(lower);
-        let upper_needed = self.needed(upper);
-        let (low_result, low_spill) = if lower_needed {
-            self.output_vector(lower)?
-        } else {
-            (self.vector_scratch.take()?, None)
-        };
-        let (high_result, high_spill) = if upper_needed {
-            self.output_vector(upper)?
-        } else {
-            (self.vector_scratch.take()?, None)
-        };
-        self.emit_vector_signed_to_fp_half(target, high_result, input, VectorHalf::Upper)?;
-        self.emit_vector_signed_to_fp_half(target, low_result, input, VectorHalf::Lower)?;
-        if lower_needed {
-            self.finish_vector(low_result, low_spill)?;
+        // Either result may reuse the input register. Read the other half first.
+        let mut halves = [(lower, VectorHalf::Lower), (upper, VectorHalf::Upper)];
+        if self.result_location(lower) == Some(Location::Vector(input)) {
+            halves.swap(0, 1);
         }
-        if upper_needed {
-            self.finish_vector(high_result, high_spill)?;
+        for (result, half) in halves {
+            // Every signed dword is exactly representable in binary64.
+            if self.needed(result) {
+                let (dst, spill) = self.output_vector(result)?;
+                self.emit_vector_signed_to_f64(dst, input, half)?;
+                self.finish_vector(dst, spill)?;
+            }
         }
         Ok(())
     }
@@ -828,34 +940,27 @@ impl LowerCtx<'_, '_, '_> {
             FpSize::F32 => jit!(self.writer();
                 scvtf V(dst.index()).s4, V(input.index()).s4
             )?,
-            FpSize::F64 => {
-                self.emit_vector_signed_to_fp_half(target, dst, input, VectorHalf::Lower)?
-            }
+            FpSize::F64 => self.emit_vector_signed_to_f64(dst, input, VectorHalf::Lower)?,
         }
         Ok(())
     }
 
-    fn emit_vector_signed_to_fp_half(
+    fn emit_vector_signed_to_f64(
         &mut self,
-        target: FpSize,
         dst: VectorRegister,
         input: VectorRegister,
         half: VectorHalf,
     ) -> Result<(), CompileError> {
-        if target != FpSize::F64 {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        let wide = self.vector_scratch.take()?;
         match half {
             VectorHalf::Lower => jit!(self.writer();
-                sxtl V(wide.index()).d2, V(input.index()).s2
+                sxtl V(dst.index()).d2, V(input.index()).s2
             )?,
             VectorHalf::Upper => jit!(self.writer();
-                sxtl2 V(wide.index()).d2, V(input.index()).s4
+                sxtl2 V(dst.index()).d2, V(input.index()).s4
             )?,
         }
         jit!(self.writer();
-            scvtf V(dst.index()).d2, V(wide.index()).d2
+            scvtf V(dst.index()).d2, V(dst.index()).d2
         )?;
         Ok(())
     }
@@ -969,6 +1074,7 @@ impl LowerCtx<'_, '_, '_> {
         emit_indefinite_if_invalid(self.writer(), lower, status)?;
 
         jit!(self.writer();
+            orr X(saved_state.index()), X(saved_state.index()), X(status.index());
             msr S3_3_C4_C4_1, XZR;
             dup V(dst.index()).d2, V(input.index()).d2[1]
         )?;
@@ -980,6 +1086,7 @@ impl LowerCtx<'_, '_, '_> {
         emit_indefinite_if_invalid(self.writer(), upper, status)?;
 
         jit!(self.writer();
+            orr X(saved_state.index()), X(saved_state.index()), X(status.index());
             msr S3_3_C4_C4_1, X(saved_state.index());
             lsr X(status.index()), X(saved_state.index()), #32;
             msr S3_3_C4_C2_0, X(status.index());
@@ -1000,6 +1107,12 @@ impl LowerCtx<'_, '_, '_> {
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input_value = input;
         let input = self.input_vector(input)?;
+        let source = if target == FpSize::F32 {
+            FpSize::F64
+        } else {
+            FpSize::F32
+        };
+        self.check_fp_inputs(source, &[input], 1)?;
         if self.try_scalar_dest_zero_upper(
             result,
             merge,
@@ -1018,6 +1131,28 @@ impl LowerCtx<'_, '_, '_> {
             },
         )? {
             return Ok(());
+        }
+        // Under FEAT_AFP (FPCR.NEP=1), scalar FCVT preserves upper lanes from Vd.
+        if self.emitter.config.features.contains(Aarch64Features::AFP) && self.needed(result) {
+            let checkpoint = self.vector_scratch.checkpoint();
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst == merge_reg || dst != input {
+                if dst != merge_reg {
+                    emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+                }
+                match target {
+                    FpSize::F32 => jit!(self.writer();
+                        fcvt S(dst.index()), D(input.index())
+                    )?,
+                    FpSize::F64 => jit!(self.writer();
+                        fcvt D(dst.index()), S(input.index())
+                    )?,
+                }
+                self.vector_scratch.restore(checkpoint);
+                return self.finish_vector(dst, spill);
+            }
+            self.vector_scratch.restore(checkpoint);
         }
         let scalar = self.vector_scratch.take()?;
         match target {
@@ -1048,6 +1183,16 @@ impl LowerCtx<'_, '_, '_> {
             emit_signed_to_fp(ctx.writer(), width, size, dst, input)
         })? {
             return Ok(());
+        }
+        // Under FEAT_AFP (FPCR.NEP=1), scalar SCVTF preserves upper lanes from Vd.
+        if self.emitter.config.features.contains(Aarch64Features::AFP) && self.needed(result) {
+            let merge_reg = self.input_vector(merge)?;
+            let (dst, spill) = self.output_vector(result)?;
+            if dst != merge_reg {
+                emit_move(&mut self.emitter.writer, dst, merge_reg)?;
+            }
+            emit_signed_to_fp(self.writer(), width, size, dst, input)?;
+            return self.finish_vector(dst, spill);
         }
         let scalar = self.vector_scratch.take()?;
         emit_signed_to_fp(self.writer(), width, size, scalar, input)?;
@@ -1110,6 +1255,34 @@ impl LowerCtx<'_, '_, '_> {
             return emit_fp_to_signed(self.writer(), operation.size(), width, dst, rounded);
         }
 
+        // Guarded FEAT_JSCVT fast path for CVTTSD2SI r32, xmm when FRINTTS is absent:
+        // FJCVTZS sets PSTATE.Z=1 iff Dn is an exact signed 32-bit integer in
+        // [-2^31, 2^31-1] (excluding -0.0, NaN, +/-Inf, fractions, subnormals, overflow)
+        // with zero FPSR exceptions. On Z=0 we restore FPSR and fall through to the exact
+        // x86 0x8000_0000 / truncation slow path.
+        let jscvt_fast_done = if width == Width::W32
+            && operation.size() == FpSize::F64
+            && operation.rounding() == FpRoundingMode::TowardZero
+            && self
+                .emitter
+                .config
+                .features
+                .contains(Aarch64Features::JSCVT)
+        {
+            let checkpoint = self.scratch.checkpoint();
+            let saved_fpsr = self.scratch.take()?;
+            jit!(self.writer(); mrs X(saved_fpsr.index()), S3_3_C4_C4_1)?;
+            self.writer()
+                .emit_word(enc::fjcvtzs(dst.index().into(), input.index().into()))?;
+            let branch = self.writer().pos();
+            self.writer().emit_word(enc::b_cond(0, 0))?;
+            jit!(self.writer(); msr S3_3_C4_C4_1, X(saved_fpsr.index()))?;
+            self.scratch.restore(checkpoint);
+            Some(branch)
+        } else {
+            None
+        };
+
         let input = match operation.rounding() {
             FpRoundingMode::TowardZero => input,
             FpRoundingMode::Current => {
@@ -1140,7 +1313,12 @@ impl LowerCtx<'_, '_, '_> {
             input,
         )?;
         emit_constant(self.writer(), width, bits, signed_indefinite(width))?;
-        emit_valid_or_indefinite(self.writer(), width, dst, bits)
+        emit_valid_or_indefinite(self.writer(), width, dst, bits)?;
+        if let Some(branch) = jscvt_fast_done {
+            let done = self.writer().pos();
+            patch_relocation(self.writer(), branch, done, BranchRelocKind::BCond19)?;
+        }
+        Ok(())
     }
 
     pub(in crate::compile::lower) fn fp_compare(
@@ -1152,6 +1330,7 @@ impl LowerCtx<'_, '_, '_> {
             FpCompareOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], 1)?;
         emit_compare(self.writer(), operation.size(), operation.kind(), lhs, rhs)
     }
 
@@ -1163,12 +1342,101 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation = FpMaskCompareOp::decode(self.aux())
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
+        let size = operation.size();
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(size, &[lhs, rhs], 1)?;
         let predicate = operation.predicate();
-        emit_compare(self.writer(), operation.size(), predicate.kind(), lhs, rhs)?;
-        let mask = self.scratch.take()?;
-        emit_relation_mask(self.writer(), operation.size(), predicate.relation(), mask)?;
+        let relation = predicate.relation();
+        let mask = self.vector_scratch.take()?;
+
+        // Lower scalar FP mask compares using Advanced SIMD scalar FCMEQ/FCMGE/FCMGT
+        // so PSTATE.NZCV is never clobbered (avoiding MRS/MSR NZCV around CMPSS/CMPSD)
+        // and the mask stays in the SIMD domain without GPR transfers.
+        match (predicate.kind(), relation) {
+            (FpCompareKind::Quiet, FpRelation::Oeq) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, rhs)?;
+            }
+            (FpCompareKind::Quiet, FpRelation::Une) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, rhs)?;
+                jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+            }
+            (FpCompareKind::Quiet, FpRelation::Ord | FpRelation::Uno) => {
+                let work = self.vector_scratch.take()?;
+                emit_scalar_eq(self.writer(), size, work, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                jit!(self.writer();
+                    and V(mask.index()).b16, V(work.index()).b16, V(mask.index()).b16
+                )?;
+                if relation == FpRelation::Uno {
+                    jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+                }
+            }
+            (FpCompareKind::Quiet, FpRelation::False | FpRelation::True) => {
+                emit_scalar_eq(self.writer(), size, mask, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                if self.needed(result) {
+                    if relation == FpRelation::False {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0)?;
+                    } else {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0xff)?;
+                    }
+                }
+            }
+            (FpCompareKind::Signaling, FpRelation::False | FpRelation::True) => {
+                emit_scalar_gt(self.writer(), size, mask, lhs, rhs)?;
+                if self.needed(result) {
+                    if relation == FpRelation::False {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0)?;
+                    } else {
+                        jit!(self.writer(); movi V(mask.index()).b16, #0xff)?;
+                    }
+                }
+            }
+            (FpCompareKind::Signaling, FpRelation::Oeq | FpRelation::Une) => {
+                let work = self.vector_scratch.take()?;
+                emit_scalar_ge(self.writer(), size, work, lhs, rhs)?;
+                emit_scalar_ge(self.writer(), size, mask, rhs, lhs)?;
+                jit!(self.writer();
+                    and V(mask.index()).b16, V(work.index()).b16, V(mask.index()).b16
+                )?;
+                if relation == FpRelation::Une {
+                    jit!(self.writer(); not V(mask.index()).b16, V(mask.index()).b16)?;
+                }
+            }
+            (FpCompareKind::Signaling, _) => {
+                let work = matches!(
+                    relation,
+                    FpRelation::Ord | FpRelation::Uno | FpRelation::One | FpRelation::Ueq
+                )
+                .then(|| self.vector_scratch.take())
+                .transpose()?;
+                emit_scalar_relation(self.writer(), size, relation, mask, lhs, rhs, work)?;
+            }
+            (FpCompareKind::Quiet, _) => {
+                // Rare AVX quiet ordered/unordered relations: preserve FPSR across
+                // signaling FCMGT/FCMGE and observe only sNaN/denormal via FCMEQ.
+                let gpr_checkpoint = self.scratch.checkpoint();
+                let prior_fpsr = self.scratch.take()?;
+                let compare_fpsr = self.scratch.take()?;
+                jit!(self.writer();
+                    mrs X(prior_fpsr.index()), S3_3_C4_C4_1;
+                    bic W(compare_fpsr.index()), W(prior_fpsr.index()), #1;
+                    msr S3_3_C4_C4_1, X(compare_fpsr.index())
+                )?;
+                let work = self.vector_scratch.take()?;
+                emit_scalar_eq(self.writer(), size, work, lhs, lhs)?;
+                emit_scalar_eq(self.writer(), size, mask, rhs, rhs)?;
+                jit!(self.writer();
+                    mrs X(compare_fpsr.index()), S3_3_C4_C4_1;
+                    orr W(compare_fpsr.index()), W(prior_fpsr.index()), W(compare_fpsr.index())
+                )?;
+                emit_scalar_relation(self.writer(), size, relation, mask, lhs, rhs, Some(work))?;
+                jit!(self.writer(); msr S3_3_C4_C4_1, X(compare_fpsr.index()))?;
+                self.scratch.restore(gpr_checkpoint);
+            }
+        }
+
         if !self.needed(result) {
             return Ok(());
         }
@@ -1177,9 +1445,9 @@ impl LowerCtx<'_, '_, '_> {
         if dst != lhs {
             emit_move(self.writer(), dst, lhs)?;
         }
-        match operation.size() {
-            FpSize::F32 => jit!(self.writer(); ins V(dst.index()).s[0], W(mask.index()))?,
-            FpSize::F64 => jit!(self.writer(); ins V(dst.index()).d[0], X(mask.index()))?,
+        match size {
+            FpSize::F32 => jit!(self.writer(); ins V(dst.index()).s[0], V(mask.index()).s[0])?,
+            FpSize::F64 => jit!(self.writer(); ins V(dst.index()).d[0], V(mask.index()).d[0])?,
         }
         self.finish_vector(dst, spill)
     }
@@ -1194,6 +1462,7 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], u8::MAX)?;
         let predicate = operation.predicate();
 
         if self.needed(result)
@@ -1390,13 +1659,94 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
+    // With AH clear, ordinary arithmetic can consume a subnormal without
+    // setting IDC. Test only the active lanes and keep NZCV unchanged.
+    fn check_fp_inputs(
+        &mut self,
+        size: FpSize,
+        operands: &[VectorRegister],
+        lanes: u8,
+    ) -> Result<(), CompileError> {
+        if !self.emitter.config.software_denormal_checks() {
+            return Ok(());
+        }
+        let mut gprs = self.scratch;
+        let bits = gprs.take()?;
+        let mut vectors = self.vector_scratch;
+        let packed = vectors.try_take().zip(vectors.try_take());
+        let (all, magnitude, fraction_bits) = match size {
+            FpSize::F32 => (0b1111, 0x7fff_ffff_i64, 23),
+            FpSize::F64 => (0b0011, 0x7fff_ffff_ffff_ffff_i64, 52),
+        };
+        let active = lanes & all;
+        let mut writer = self.writer();
+        for (index, &src) in operands.iter().enumerate() {
+            if operands[..index].contains(&src) {
+                continue;
+            }
+            if active == all
+                && let Some((magnitudes, mask)) = packed
+            {
+                // Drop the sign and keep only magnitudes below the smallest
+                // normal value. Both signs of zero reduce to zero.
+                match size {
+                    FpSize::F32 => jit!(writer;
+                        mov W(bits.index()), #0x01000000;
+                        dup V(mask.index()).s4, W(bits.index());
+                        shl V(magnitudes.index()).s4, V(src.index()).s4, #1;
+                        cmhi V(mask.index()).s4, V(mask.index()).s4, V(magnitudes.index()).s4
+                    )?,
+                    FpSize::F64 => jit!(writer;
+                        mov X(bits.index()), #0x0020000000000000_i64;
+                        dup V(mask.index()).d2, X(bits.index());
+                        shl V(magnitudes.index()).d2, V(src.index()).d2, #1;
+                        cmhi V(mask.index()).d2, V(mask.index()).d2, V(magnitudes.index()).d2
+                    )?,
+                }
+                jit!(writer;
+                    and V(mask.index()).b16, V(mask.index()).b16, V(magnitudes.index()).b16;
+                    umaxv V(mask.index()).b[0], V(mask.index()).b16;
+                    umov W(bits.index()), V(mask.index()).b[0];
+                    cbz W(bits.index()), >next;
+                    mrs X(bits.index()), S3_3_C4_C4_1;
+                    orr W(bits.index()), W(bits.index()), #0x80;
+                    msr S3_3_C4_C4_1, X(bits.index());
+                    next:
+                )?;
+                continue;
+            }
+            let mut remaining = active;
+            while remaining != 0 {
+                let lane = remaining.trailing_zeros();
+                remaining &= remaining - 1;
+                match size {
+                    FpSize::F32 => jit!(writer; umov W(bits.index()), V(src.index()).s[lane])?,
+                    FpSize::F64 => jit!(writer; umov X(bits.index()), V(src.index()).d[lane])?,
+                }
+                jit!(writer;
+                    and X(bits.index()), X(bits.index()), #magnitude;
+                    cbz X(bits.index()), >next;
+                    lsr X(bits.index()), X(bits.index()), #fraction_bits;
+                    cbnz X(bits.index()), >next;
+                    mrs X(bits.index()), S3_3_C4_C4_1;
+                    orr W(bits.index()), W(bits.index()), #0x80;
+                    msr S3_3_C4_C4_1, X(bits.index());
+                    next:
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_fp_vector(
         &mut self,
         result: ValueId,
         emit: impl FnOnce(&mut CodeWriter<'_>, VectorRegister) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
+        // An overwritten result can still raise a guest SIMD exception.
         if !self.needed(result) {
-            return Ok(());
+            let dst = self.vector_scratch.take()?;
+            return emit(self.writer(), dst);
         }
         let (dst, spill) = self.output_vector(result)?;
         emit(self.writer(), dst)?;
@@ -1410,6 +1760,23 @@ impl LowerCtx<'_, '_, '_> {
         dst: VectorRegister,
         input: VectorRegister,
     ) -> Result<(), CompileError> {
+        // Fixed-direction FRINT instructions do not set IXC. FRINTX on
+        // the same input detects the fractional lanes in any rounding mode.
+        if operation.mode() != FpRoundMode::Current && !operation.suppresses_precision() {
+            let discard = if dst == input {
+                self.vector_scratch.take()?
+            } else {
+                dst
+            };
+            emit_round(
+                self.writer(),
+                form,
+                operation.size(),
+                RoundInstruction::Exact,
+                discard,
+                input,
+            )?;
+        }
         let instruction = match operation.mode() {
             FpRoundMode::NearestEven => RoundInstruction::NearestEven,
             FpRoundMode::TowardNegative => RoundInstruction::TowardNegative,
@@ -1766,44 +2133,116 @@ fn emit_compare(
     Ok(())
 }
 
-macro_rules! relation_mask {
-    ($writer:expr, $relation:expr, $register:ident, $zero:ident, $dst:expr) => {
-        match $relation {
-            FpRelation::Oeq => jit!($writer; csetm $register($dst), eq)?,
-            FpRelation::Olt => jit!($writer; csetm $register($dst), lo)?,
-            FpRelation::Ole => jit!($writer; csetm $register($dst), ls)?,
-            FpRelation::Uno => jit!($writer; csetm $register($dst), vs)?,
-            FpRelation::Une => jit!($writer; csetm $register($dst), ne)?,
-            FpRelation::Uge => jit!($writer; csetm $register($dst), hs)?,
-            FpRelation::Ugt => jit!($writer; csetm $register($dst), hi)?,
-            FpRelation::Ord => jit!($writer; csetm $register($dst), vc)?,
-            FpRelation::Ueq => jit!($writer;
-                csetm $register($dst), eq;
-                csinv $register($dst), $register($dst), $zero, vc
-            )?,
-            FpRelation::Ult => jit!($writer; csetm $register($dst), lt)?,
-            FpRelation::Ule => jit!($writer; csetm $register($dst), le)?,
-            FpRelation::False => jit!($writer; mov $register($dst), $zero)?,
-            FpRelation::One => jit!($writer;
-                csetm $register($dst), ne;
-                csel $register($dst), $register($dst), $zero, vc
-            )?,
-            FpRelation::Oge => jit!($writer; csetm $register($dst), ge)?,
-            FpRelation::Ogt => jit!($writer; csetm $register($dst), gt)?,
-            FpRelation::True => jit!($writer; mvn $register($dst), $zero)?,
-        }
-    };
+fn emit_scalar_eq(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmeq_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
 }
 
-fn emit_relation_mask(
+fn emit_scalar_ge(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmge_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
+}
+
+fn emit_scalar_gt(
+    writer: &mut CodeWriter<'_>,
+    size: FpSize,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+) -> Result<(), CompileError> {
+    let sz = u32::from(size == FpSize::F64);
+    writer.emit_word(enc::fcmgt_scalar(
+        sz,
+        dst.index().into(),
+        lhs.index().into(),
+        rhs.index().into(),
+    ))?;
+    Ok(())
+}
+
+fn emit_scalar_relation(
     writer: &mut CodeWriter<'_>,
     size: FpSize,
     relation: FpRelation,
-    dst: Gpr,
+    dst: VectorRegister,
+    lhs: VectorRegister,
+    rhs: VectorRegister,
+    work: Option<VectorRegister>,
 ) -> Result<(), CompileError> {
-    match size {
-        FpSize::F32 => relation_mask!(writer, relation, W, WZR, dst.index()),
-        FpSize::F64 => relation_mask!(writer, relation, X, XZR, dst.index()),
+    match relation {
+        FpRelation::Oeq => emit_scalar_eq(writer, size, dst, lhs, rhs)?,
+        FpRelation::Olt => emit_scalar_gt(writer, size, dst, rhs, lhs)?,
+        FpRelation::Ole => emit_scalar_ge(writer, size, dst, rhs, lhs)?,
+        FpRelation::Uno | FpRelation::Ord => {
+            let work = work.unwrap_or_else(|| unreachable!("Ord/Uno requires scratch vector"));
+            emit_scalar_ge(writer, size, work, lhs, rhs)?;
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer;
+                orr V(dst.index()).b16, V(work.index()).b16, V(dst.index()).b16
+            )?;
+            if relation == FpRelation::Uno {
+                jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+            }
+        }
+        FpRelation::Une => {
+            emit_scalar_eq(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Uge => {
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ugt => {
+            emit_scalar_ge(writer, size, dst, rhs, lhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ueq | FpRelation::One => {
+            let work = work.unwrap_or_else(|| unreachable!("Ueq/One requires scratch vector"));
+            emit_scalar_gt(writer, size, work, lhs, rhs)?;
+            emit_scalar_gt(writer, size, dst, rhs, lhs)?;
+            jit!(writer;
+                orr V(dst.index()).b16, V(work.index()).b16, V(dst.index()).b16
+            )?;
+            if relation == FpRelation::Ueq {
+                jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+            }
+        }
+        FpRelation::Ult => {
+            emit_scalar_ge(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::Ule => {
+            emit_scalar_gt(writer, size, dst, lhs, rhs)?;
+            jit!(writer; not V(dst.index()).b16, V(dst.index()).b16)?;
+        }
+        FpRelation::False => jit!(writer; movi V(dst.index()).b16, #0)?,
+        FpRelation::Oge => emit_scalar_ge(writer, size, dst, lhs, rhs)?,
+        FpRelation::Ogt => emit_scalar_gt(writer, size, dst, lhs, rhs)?,
+        FpRelation::True => jit!(writer; movi V(dst.index()).b16, #0xff)?,
     }
     Ok(())
 }
@@ -2482,19 +2921,19 @@ fn emit_scalar(
             fmax D(dst.index()), D(lhs.index()), D(rhs.index())
         )?,
         (FpBinaryKind::Min, FpSize::F32) => jit!(writer;
-            fcmp S(lhs.index()), S(rhs.index());
+            fcmpe S(lhs.index()), S(rhs.index());
             fcsel S(dst.index()), S(lhs.index()), S(rhs.index()), mi
         )?,
         (FpBinaryKind::Min, FpSize::F64) => jit!(writer;
-            fcmp D(lhs.index()), D(rhs.index());
+            fcmpe D(lhs.index()), D(rhs.index());
             fcsel D(dst.index()), D(lhs.index()), D(rhs.index()), mi
         )?,
         (FpBinaryKind::Max, FpSize::F32) => jit!(writer;
-            fcmp S(lhs.index()), S(rhs.index());
+            fcmpe S(lhs.index()), S(rhs.index());
             fcsel S(dst.index()), S(lhs.index()), S(rhs.index()), gt
         )?,
         (FpBinaryKind::Max, FpSize::F64) => jit!(writer;
-            fcmp D(lhs.index()), D(rhs.index());
+            fcmpe D(lhs.index()), D(rhs.index());
             fcsel D(dst.index()), D(lhs.index()), D(rhs.index()), gt
         )?,
     }

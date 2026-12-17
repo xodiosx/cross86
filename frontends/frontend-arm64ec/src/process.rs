@@ -71,12 +71,58 @@ pub fn initialize() -> &'static Process {
     PROCESS.call_once(|| {
         let platform = ntdll::code_heap_platform();
         let is_wine = ntdll::uses_wine_synchronous_notifications();
-        let features = host_features(is_wine);
+        let mut features = host_features(is_wine);
         crate::sha256::set_hardware_sha2(features.contains(HostFeatures::SHA));
         let resolved =
             resolve_process_config(is_wine).unwrap_or_else(|error| failure::configuration(&error));
         let config = resolved.config;
-        let options = config.translation;
+        let mut options = config.translation;
+        if options.use_hardware_tso {
+            features |= HostFeatures::HARDWARE_TSO;
+        } else {
+            features.remove(HostFeatures::HARDWARE_TSO);
+        }
+        if options.use_hardware_apflg && options.use_hardware_tso {
+            if let Some(probe) = ntdll::probe_apple_apflg() {
+                if probe.active != 0 && probe.gates_passed == 0x0f && probe.pf_bit_is_even != 0 {
+                    features |=
+                        HostFeatures::APPLE_APFLG | HostFeatures::FLAGM | HostFeatures::FLAGM2;
+                    let msg = alloc::format!(
+                        "ARM64EC Apple APFLG active: gates={:#x} pf_even={} g1=({:#x},{:#x},{:#x}) g4=({:#x},{:#x})",
+                        probe.gates_passed,
+                        probe.pf_bit_is_even,
+                        probe.gate1_a,
+                        probe.gate1_b,
+                        probe.gate1_c,
+                        probe.gate4_handler,
+                        probe.gate4_after,
+                    );
+                    ntdll::debug_print(&msg);
+                } else {
+                    features.remove(HostFeatures::APPLE_APFLG);
+                    options = options.with_hardware_apflg_enabled(false);
+                    let msg = alloc::format!(
+                        "ARM64EC Apple APFLG inactive: gates={:#x} pf_even={} g1=({:#x},{:#x},{:#x}) g4=({:#x},{:#x})",
+                        probe.gates_passed,
+                        probe.pf_bit_is_even,
+                        probe.gate1_a,
+                        probe.gate1_b,
+                        probe.gate1_c,
+                        probe.gate4_handler,
+                        probe.gate4_after,
+                    );
+                    ntdll::debug_print(&msg);
+                }
+            } else if !features.contains(
+                HostFeatures::APPLE_APFLG | HostFeatures::FLAGM | HostFeatures::FLAGM2,
+            ) {
+                features.remove(HostFeatures::APPLE_APFLG);
+                options = options.with_hardware_apflg_enabled(false);
+            }
+        } else {
+            features.remove(HostFeatures::APPLE_APFLG);
+            options = options.with_hardware_apflg_enabled(false);
+        }
         if is_wine && !options.use_hardware_tso {
             ntdll::set_unix_env_if_unset(c"tu_override_uncached_as_cache_coherent", c"true");
         }

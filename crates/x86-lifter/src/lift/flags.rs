@@ -11,6 +11,7 @@ use super::BlockBuilder;
 #[derive(Copy, Clone)]
 pub(super) struct FlagState {
     cf_inverted: bool,
+    hardware_apflg: bool,
     recovery: RecoveryFlags,
 }
 
@@ -25,9 +26,10 @@ enum ResolvedCondition {
 }
 
 impl FlagState {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new_with_apflg(hardware_apflg: bool) -> Self {
         Self {
             cf_inverted: true,
+            hardware_apflg,
             recovery: RecoveryFlags::Native {
                 carry_inverted: true,
             },
@@ -180,11 +182,16 @@ impl FlagState {
         operation: FpCompareOp,
     ) -> Result<(), LiftError> {
         block.fp_compare(source, lhs, rhs, operation)?;
-        let inverted_overflow = block.nzcv_select(source, NzcvCondition::NotOverflow)?;
-        block.store_pf(source, inverted_overflow)?;
-        let zero = block.immediate(source, Type::I32, 0)?;
-        block.store_af(source, zero)?;
-        block.ax_flag(source, inverted_overflow)?;
+        if self.hardware_apflg {
+            let zero = block.immediate(source, Type::I32, 0)?;
+            block.ax_flag(source, zero)?;
+        } else {
+            let inverted_overflow = block.nzcv_select(source, NzcvCondition::NotOverflow)?;
+            block.store_pf(source, inverted_overflow)?;
+            let zero = block.immediate(source, Type::I32, 0)?;
+            block.store_af(source, zero)?;
+            block.ax_flag(source, inverted_overflow)?;
+        }
         self.cf_inverted = true;
         self.use_native_recovery();
         Ok(())
@@ -218,6 +225,16 @@ impl FlagState {
         }
 
         if matches!(condition, ConditionCode::Parity | ConditionCode::NotParity) {
+            if self.hardware_apflg {
+                let pf = block.load_pf(source)?;
+                let value = if condition == ConditionCode::Parity {
+                    pf
+                } else {
+                    let one = block.immediate(source, Type::I32, 1)?;
+                    block.xor(source, pf, one, Type::I32)?
+                };
+                return Ok(ResolvedCondition::Value(value));
+            }
             let raw = block.load_pf(source)?;
             let invert = condition == ConditionCode::Parity;
             let value = block.parity(source, raw, ParityControl::new(true, invert))?;
@@ -269,8 +286,12 @@ impl FlagState {
         ty: Type,
     ) -> Result<ValueId, LiftError> {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
-        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
-        let af = raw_byte(block, source, af, native_type(ty))?;
+        let af = if self.hardware_apflg {
+            None
+        } else {
+            let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+            Some(raw_byte(block, source, af, native_type(ty))?)
+        };
         let (result, raw_result) = if ty.bit_width().is_some_and(|bits| bits >= 32) {
             let result = block.add_with_flags(source, lhs, rhs)?;
             (result, result)
@@ -280,9 +301,11 @@ impl FlagState {
             let result = block.truncate(source, raw_result, ty)?;
             (result, raw_result)
         };
-        let pf = raw_byte(block, source, raw_result, native_type(ty))?;
-        block.store_af(source, af)?;
-        block.store_pf(source, pf)?;
+        if let Some(af) = af {
+            let pf = raw_byte(block, source, raw_result, native_type(ty))?;
+            block.store_af(source, af)?;
+            block.store_pf(source, pf)?;
+        }
         self.cf_inverted = false;
         self.recovery = RecoveryFlags::Arithmetic {
             operation: FlagArithmetic::Add,
@@ -304,8 +327,12 @@ impl FlagState {
         ty: Type,
     ) -> Result<ValueId, LiftError> {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
-        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
-        let af = raw_byte(block, source, af, native_type(ty))?;
+        let af = if self.hardware_apflg {
+            None
+        } else {
+            let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+            Some(raw_byte(block, source, af, native_type(ty))?)
+        };
         let (result, raw_result) = if ty.bit_width().is_some_and(|bits| bits >= 32) {
             let result = block.sub_with_flags(source, lhs, rhs)?;
             (result, result)
@@ -315,9 +342,11 @@ impl FlagState {
             let result = block.truncate(source, raw_result, ty)?;
             (result, raw_result)
         };
-        let pf = raw_byte(block, source, raw_result, native_type(ty))?;
-        block.store_af(source, af)?;
-        block.store_pf(source, pf)?;
+        if let Some(af) = af {
+            let pf = raw_byte(block, source, raw_result, native_type(ty))?;
+            block.store_af(source, af)?;
+            block.store_pf(source, pf)?;
+        }
         self.cf_inverted = true;
         self.recovery = RecoveryFlags::Arithmetic {
             operation: FlagArithmetic::Sub,
@@ -399,11 +428,13 @@ impl FlagState {
         operation: FlagArithmetic,
     ) -> Result<(), LiftError> {
         let (lhs, rhs, _) = widen(block, source, lhs, rhs, ty)?;
-        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
-        let af = raw_byte(block, source, af, native_type(ty))?;
-        let pf = raw_byte(block, source, result, native_type(ty))?;
-        block.store_af(source, af)?;
-        block.store_pf(source, pf)?;
+        if !self.hardware_apflg {
+            let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+            let af = raw_byte(block, source, af, native_type(ty))?;
+            let pf = raw_byte(block, source, result, native_type(ty))?;
+            block.store_af(source, af)?;
+            block.store_pf(source, pf)?;
+        }
         self.cf_inverted = operation == FlagArithmetic::Sub;
         self.recovery = RecoveryFlags::Arithmetic {
             operation,
@@ -444,22 +475,28 @@ impl FlagState {
         operation: FlagArithmetic,
     ) -> Result<(), LiftError> {
         let (lhs, rhs, size) = widen(block, source, lhs, rhs, ty)?;
-        let result_native = if ty.bit_width().is_some_and(|bits| bits >= 32)
-            || block.value_type(result) == Some(Type::I32)
-        {
-            result
+        let af = if self.hardware_apflg {
+            None
         } else {
-            block.zero_extend(source, result, Type::I32)?
+            let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
+            Some(raw_byte(block, source, af, native_type(ty))?)
         };
-        let af = auxiliary_source(block, source, lhs, rhs, native_type(ty))?;
-        let af = raw_byte(block, source, af, native_type(ty))?;
         match operation {
             FlagArithmetic::Add => block.add_nzcv(source, lhs, rhs, size)?,
             FlagArithmetic::Sub => block.sub_nzcv(source, lhs, rhs, size)?,
         }
-        let pf = raw_byte(block, source, result_native, native_type(ty))?;
-        block.store_af(source, af)?;
-        block.store_pf(source, pf)?;
+        if let Some(af) = af {
+            let result_native = if ty.bit_width().is_some_and(|bits| bits >= 32)
+                || block.value_type(result) == Some(Type::I32)
+            {
+                result
+            } else {
+                block.zero_extend(source, result, Type::I32)?
+            };
+            let pf = raw_byte(block, source, result_native, native_type(ty))?;
+            block.store_af(source, af)?;
+            block.store_pf(source, pf)?;
+        }
         self.cf_inverted = operation == FlagArithmetic::Sub;
         self.recovery = RecoveryFlags::Arithmetic {
             operation,
@@ -480,11 +517,11 @@ impl FlagState {
         rhs: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
-        let saved = block.load_nzcv(source)?;
+        let saved = block.nzcv_select(source, NzcvCondition::CarrySet)?;
         let saved = block.zero_extend(source, saved, Type::I64)?;
         let inverted = self.cf_inverted;
         let value = self.add(block, source, lhs, rhs, ty)?;
-        let control = RmifControl::new(28, 0b0010)
+        let control = RmifControl::new(63, 0b0010)
             .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
         block.rmif_nzcv(source, saved, control)?;
         self.cf_inverted = inverted;
@@ -500,11 +537,11 @@ impl FlagState {
         rhs: ValueId,
         ty: Type,
     ) -> Result<ValueId, LiftError> {
-        let saved = block.load_nzcv(source)?;
+        let saved = block.nzcv_select(source, NzcvCondition::CarrySet)?;
         let saved = block.zero_extend(source, saved, Type::I64)?;
         let inverted = self.cf_inverted;
         let value = self.sub(block, source, lhs, rhs, ty)?;
-        let control = RmifControl::new(28, 0b0010)
+        let control = RmifControl::new(63, 0b0010)
             .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
         block.rmif_nzcv(source, saved, control)?;
         self.cf_inverted = inverted;
@@ -520,12 +557,24 @@ impl FlagState {
         rhs: ValueId,
     ) -> Result<(), LiftError> {
         let saved = block.load_nzcv(source)?;
-        let saved = block.zero_extend(source, saved, Type::I64)?;
         let inverted = self.cf_inverted;
         let _ = block.sub_with_flags(source, lhs, rhs)?;
-        let control = RmifControl::new(28, 0b1011)
-            .unwrap_or_else(|| unreachable!("NZCV preserve mask is valid"));
-        block.rmif_nzcv(source, saved, control)?;
+        if self.hardware_apflg {
+            // Hardware APFLG updates NZCV[27:26] on SUBS, and RMIF does not
+            // restore bits [27:26]; merge only Z (bit 30) into the saved NZCV.
+            let current = block.load_nzcv(source)?;
+            let keep_mask = block.immediate(source, Type::I32, !(1_u64 << 30))?;
+            let z_mask = block.immediate(source, Type::I32, 1_u64 << 30)?;
+            let preserved = block.and(source, saved, keep_mask, Type::I32)?;
+            let z_bit = block.and(source, current, z_mask, Type::I32)?;
+            let merged = block.or(source, preserved, z_bit, Type::I32)?;
+            block.store_nzcv(source, merged)?;
+        } else {
+            let saved = block.zero_extend(source, saved, Type::I64)?;
+            let control = RmifControl::new(28, 0b1011)
+                .unwrap_or_else(|| unreachable!("NZCV preserve mask is valid"));
+            block.rmif_nzcv(source, saved, control)?;
+        }
         self.cf_inverted = inverted;
         self.use_native_recovery();
         Ok(())
@@ -625,12 +674,26 @@ impl FlagState {
         let input32 = block.zero_extend(source, input, Type::I32)?;
         let one32 = block.zero_extend(source, one, Type::I32)?;
         let result32 = block.zero_extend(source, result, Type::I32)?;
-        let pf = raw_byte(block, source, result32, Type::I32)?;
-        let af = auxiliary_source(block, source, input32, one32, Type::I32)?;
-        let af = raw_byte(block, source, af, Type::I32)?;
-        block.store_pf(source, pf)?;
-        block.store_af(source, af)?;
-        block.set_small_nzv(source, result32, integer_size(ty)?)?;
+        if self.hardware_apflg {
+            let saved = block.load_nzcv(source)?;
+            let saved = block.zero_extend(source, saved, Type::I64)?;
+            if subtract {
+                block.sub_nzcv(source, input32, one32, IntegerSize::I32)?;
+            } else {
+                block.add_nzcv(source, input32, one32, IntegerSize::I32)?;
+            }
+            block.set_small_nzv(source, result32, integer_size(ty)?)?;
+            let carry_control = RmifControl::new(28, 0b0010)
+                .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
+            block.rmif_nzcv(source, saved, carry_control)?;
+        } else {
+            let pf = raw_byte(block, source, result32, Type::I32)?;
+            let af = auxiliary_source(block, source, input32, one32, Type::I32)?;
+            let af = raw_byte(block, source, af, Type::I32)?;
+            block.store_pf(source, pf)?;
+            block.store_af(source, af)?;
+            block.set_small_nzv(source, result32, integer_size(ty)?)?;
+        }
 
         let overflow = if subtract {
             block.and_not(source, input32, result32, Type::I32)?
@@ -668,18 +731,35 @@ impl FlagState {
     ) -> Result<ValueId, LiftError> {
         let input32 = block.zero_extend(source, input, Type::I32)?;
         let one32 = block.zero_extend(source, one, Type::I32)?;
-        let result32 = if subtract {
-            block.sub(source, input32, one32, Type::I32)?
+        let (result32, result) = if self.hardware_apflg {
+            let saved = block.load_nzcv(source)?;
+            let saved = block.zero_extend(source, saved, Type::I64)?;
+            let result32 = if subtract {
+                block.sub_with_flags(source, input32, one32)?
+            } else {
+                block.add_with_flags(source, input32, one32)?
+            };
+            let result = block.truncate(source, result32, ty)?;
+            block.set_small_nzv(source, result32, integer_size(ty)?)?;
+            let carry_control = RmifControl::new(28, 0b0010)
+                .unwrap_or_else(|| unreachable!("carry RMIF control is valid"));
+            block.rmif_nzcv(source, saved, carry_control)?;
+            (result32, result)
         } else {
-            block.add(source, input32, one32, Type::I32)?
+            let result32 = if subtract {
+                block.sub(source, input32, one32, Type::I32)?
+            } else {
+                block.add(source, input32, one32, Type::I32)?
+            };
+            let result = block.truncate(source, result32, ty)?;
+            let pf = raw_byte(block, source, result32, Type::I32)?;
+            let af = auxiliary_source(block, source, input32, one32, Type::I32)?;
+            let af = raw_byte(block, source, af, Type::I32)?;
+            block.store_pf(source, pf)?;
+            block.store_af(source, af)?;
+            block.set_small_nzv(source, result32, integer_size(ty)?)?;
+            (result32, result)
         };
-        let result = block.truncate(source, result32, ty)?;
-        let pf = raw_byte(block, source, result32, Type::I32)?;
-        let af = auxiliary_source(block, source, input32, one32, Type::I32)?;
-        let af = raw_byte(block, source, af, Type::I32)?;
-        block.store_pf(source, pf)?;
-        block.store_af(source, af)?;
-        block.set_small_nzv(source, result32, integer_size(ty)?)?;
 
         let overflow = if subtract {
             block.and_not(source, input32, result32, Type::I32)?
@@ -716,12 +796,18 @@ impl FlagState {
     ) -> Result<ValueId, LiftError> {
         if matches!(ty, Type::I32 | Type::I64) {
             self.rectify_carry(block, source, false)?;
-            let af = block.xor(source, lhs, rhs, ty)?;
-            let af = raw_byte(block, source, af, ty)?;
+            let af = if self.hardware_apflg {
+                None
+            } else {
+                let af = block.xor(source, lhs, rhs, ty)?;
+                Some(raw_byte(block, source, af, ty)?)
+            };
             let value = block.adc_with_flags(source, lhs, rhs)?;
-            let pf = raw_byte(block, source, value, ty)?;
-            block.store_af(source, af)?;
-            block.store_pf(source, pf)?;
+            if let Some(af) = af {
+                let pf = raw_byte(block, source, value, ty)?;
+                block.store_af(source, af)?;
+                block.store_pf(source, pf)?;
+            }
             self.cf_inverted = false;
             self.use_native_recovery();
             return Ok(value);
@@ -743,12 +829,18 @@ impl FlagState {
     ) -> Result<ValueId, LiftError> {
         if matches!(ty, Type::I32 | Type::I64) {
             self.rectify_carry(block, source, true)?;
-            let af = block.xor(source, lhs, rhs, ty)?;
-            let af = raw_byte(block, source, af, ty)?;
+            let af = if self.hardware_apflg {
+                None
+            } else {
+                let af = block.xor(source, lhs, rhs, ty)?;
+                Some(raw_byte(block, source, af, ty)?)
+            };
             let value = block.sbb_with_flags(source, lhs, rhs)?;
-            let pf = raw_byte(block, source, value, ty)?;
-            block.store_af(source, af)?;
-            block.store_pf(source, pf)?;
+            if let Some(af) = af {
+                let pf = raw_byte(block, source, value, ty)?;
+                block.store_af(source, af)?;
+                block.store_pf(source, pf)?;
+            }
             self.cf_inverted = true;
             self.use_native_recovery();
             return Ok(value);
@@ -873,8 +965,12 @@ impl FlagState {
         subtract: bool,
     ) -> Result<(), LiftError> {
         let (lhs_native, rhs_native, _) = widen(block, source, lhs, rhs, ty)?;
-        let af = auxiliary_source(block, source, lhs_native, rhs_native, native_type(ty))?;
-        let af = raw_byte(block, source, af, native_type(ty))?;
+        let af = if self.hardware_apflg {
+            None
+        } else {
+            let af = auxiliary_source(block, source, lhs_native, rhs_native, native_type(ty))?;
+            Some(raw_byte(block, source, af, native_type(ty))?)
+        };
         self.rectify_carry(block, source, subtract)?;
         if matches!(ty, Type::I8 | Type::I16) {
             if subtract {
@@ -887,9 +983,11 @@ impl FlagState {
         } else {
             block.adc_nzcv(source, lhs, rhs)?;
         }
-        let pf = raw_byte(block, source, result, ty)?;
-        block.store_af(source, af)?;
-        block.store_pf(source, pf)?;
+        if let Some(af) = af {
+            let pf = raw_byte(block, source, result, ty)?;
+            block.store_af(source, af)?;
+            block.store_pf(source, pf)?;
+        }
         self.cf_inverted = subtract;
         self.use_native_recovery();
         Ok(())
@@ -964,13 +1062,15 @@ impl FlagState {
             self.cf_inverted = false;
             value
         };
-        let pf = raw_flag_source(block, source, pf, ty)?;
-        block.store_pf(source, pf)?;
-        // Logic instructions leave AF architecturally undefined, but hardware
-        // exposes it as cleared through PUSHF/LAHF. AF is stored as an
-        // auxiliary raw source, so matching PF's raw source makes the packed
-        // AF bit resolve to zero.
-        block.store_af(source, pf)?;
+        if !self.hardware_apflg {
+            let pf = raw_flag_source(block, source, pf, ty)?;
+            block.store_pf(source, pf)?;
+            // Logic instructions leave AF architecturally undefined, but hardware
+            // exposes it as cleared through PUSHF/LAHF. AF is stored as an
+            // auxiliary raw source, so matching PF's raw source makes the packed
+            // AF bit resolve to zero.
+            block.store_af(source, pf)?;
+        }
         self.recovery = RecoveryFlags::Logic {
             value,
             bits: ty.bit_width().unwrap_or(0) as u8,
@@ -1036,11 +1136,25 @@ impl FlagState {
             block.zero_extend(source, value, native)?
         };
         let zero = block.immediate(source, native, 0)?;
-        let _ = block.sub_with_flags(source, value, zero)?;
-        let zero = block.immediate(source, Type::I32, 0)?;
-        let odd = block.immediate(source, Type::I32, 1)?;
-        block.store_pf(source, odd)?;
-        block.store_af(source, zero)?;
+        if self.hardware_apflg {
+            let zf = block.icmp(
+                source,
+                value,
+                zero,
+                aarch64_ir::NzcvControl::new(NzcvCondition::Equal),
+            )?;
+            let shift = block.immediate(source, Type::I8, 30)?;
+            let z_bit = block.shift_left(source, zf, shift, Type::I32)?;
+            let c_bit = block.immediate(source, Type::I32, 1 << 29)?;
+            let nzcv = block.or(source, z_bit, c_bit, Type::I32)?;
+            block.store_nzcv(source, nzcv)?;
+        } else {
+            let _ = block.sub_with_flags(source, value, zero)?;
+            let zero = block.immediate(source, Type::I32, 0)?;
+            let odd = block.immediate(source, Type::I32, 1)?;
+            block.store_pf(source, odd)?;
+            block.store_af(source, zero)?;
+        }
         self.cf_inverted = true;
         self.use_native_recovery();
         Ok(())
@@ -1081,8 +1195,10 @@ impl FlagState {
             self.cf_inverted = false;
             result
         };
-        block.store_pf(source, pf)?;
-        block.invalidate_flags(source, FlagMask::AF)?;
+        if !self.hardware_apflg {
+            block.store_pf(source, pf)?;
+            block.invalidate_flags(source, FlagMask::AF)?;
+        }
 
         let carry_bit = match shift {
             aarch64_ir::ShiftType::Lsl if u32::from(count) <= bits => Some(bits - u32::from(count)),
@@ -1155,16 +1271,21 @@ impl FlagState {
     ) -> Result<(), LiftError> {
         let bits = ty.bit_width().ok_or(LiftError::UnsupportedType(ty))? as u8;
         let native_carry_inverted = self.cf_inverted;
-        let previous_pf = block.load_pf(source)?;
-        let previous_af = active.map(|_| block.load_af(source)).transpose()?;
         let control = aarch64_ir::ShiftFlagsControl::new(shift, self.cf_inverted);
-        let pf = block.shift_flags(source, result, input, count, previous_pf, control)?;
-        block.store_pf(source, pf)?;
-        if let (Some(active), Some(previous_af)) = (active, previous_af) {
-            let af = block.select(source, active, pf, previous_af, Type::I32)?;
-            block.store_af(source, af)?;
+        if self.hardware_apflg {
+            let dummy = block.immediate(source, Type::I32, 0)?;
+            let _ = block.shift_flags(source, result, input, count, dummy, control)?;
         } else {
-            block.invalidate_flags(source, FlagMask::AF)?;
+            let previous_pf = block.load_pf(source)?;
+            let previous_af = active.map(|_| block.load_af(source)).transpose()?;
+            let pf = block.shift_flags(source, result, input, count, previous_pf, control)?;
+            block.store_pf(source, pf)?;
+            if let (Some(active), Some(previous_af)) = (active, previous_af) {
+                let af = block.select(source, active, pf, previous_af, Type::I32)?;
+                block.store_af(source, af)?;
+            } else {
+                block.invalidate_flags(source, FlagMask::AF)?;
+            }
         }
         self.recovery = RecoveryFlags::Shift {
             input,
@@ -1268,11 +1389,13 @@ impl FlagState {
             .value_type(input)
             .unwrap_or_else(|| unreachable!("zero idiom input is a valid value"));
         let value = block.sub_with_flags(source, input, input)?;
-        let pf = raw_flag_source(block, source, value, ty)?;
-        block.store_pf(source, pf)?;
-        // XOR/SUB zero idioms expose AF as cleared on real hardware. Store the
-        // same raw source as PF so the packed AF bit resolves to zero.
-        block.store_af(source, pf)?;
+        if !self.hardware_apflg {
+            let pf = raw_flag_source(block, source, value, ty)?;
+            block.store_pf(source, pf)?;
+            // XOR/SUB zero idioms expose AF as cleared on real hardware. Store the
+            // same raw source as PF so the packed AF bit resolves to zero.
+            block.store_af(source, pf)?;
+        }
         self.cf_inverted = true;
         self.recovery = RecoveryFlags::Logic {
             value,
@@ -1289,8 +1412,6 @@ impl FlagState {
         system: ValueId,
     ) -> Result<ValueId, LiftError> {
         let nzcv = block.load_nzcv(source)?;
-        let pf_raw = block.load_pf(source)?;
-        let af_raw = block.load_af(source)?;
         let direction = block.zero_extend(source, direction, Type::I64)?;
         let direction_shift = Shift::new(ShiftType::Lsl, 10)
             .unwrap_or_else(|| unreachable!("direction shift is encodable"));
@@ -1318,6 +1439,15 @@ impl FlagState {
             word = insert_bit(block, source, word, bit, target_bit)?;
         }
 
+        if self.hardware_apflg {
+            let parity = extract_bit(block, source, nzcv, 26)?;
+            word = insert_bit(block, source, word, parity, 2)?;
+            let af = extract_bit(block, source, nzcv, 27)?;
+            return insert_bit(block, source, word, af, 4);
+        }
+
+        let pf_raw = block.load_pf(source)?;
+        let af_raw = block.load_af(source)?;
         let parity = block.parity(source, pf_raw, ParityControl::new(true, true))?;
         word = insert_bit(block, source, word, parity, 2)?;
 
@@ -1378,6 +1508,9 @@ impl FlagState {
         block: &mut BlockBuilder<'_>,
         source: SourceId,
     ) -> Result<ValueId, LiftError> {
+        if self.hardware_apflg {
+            return block.load_af(source).map_err(Into::into);
+        }
         let af = block.load_af(source)?;
         let pf = block.load_pf(source)?;
         let raw = block.xor(source, af, pf, Type::I32)?;
@@ -1429,8 +1562,16 @@ impl FlagState {
                 Type::I64 => block.truncate(source, low, Type::I32)?,
                 _ => return Err(LiftError::UnsupportedType(ty)),
             };
-            let parity = block.parity(source, parity, ParityControl::new(true, false))?;
-            block.store_pf(source, parity)?;
+            if self.hardware_apflg {
+                let even = block.parity(source, parity, ParityControl::new(true, true))?;
+                let shift = block.immediate(source, Type::I8, 2)?;
+                let pf_word = block.shift_left(source, even, shift, Type::I32)?;
+                let always = block.immediate(source, Type::I32, 1)?;
+                block.write_rflags(source, pf_word, always, FlagMask::PF)?;
+            } else {
+                let parity = block.parity(source, parity, ParityControl::new(true, false))?;
+                block.store_pf(source, parity)?;
+            }
         }
         let condition = block.immediate(source, Type::I32, 1)?;
         block.write_rflags(

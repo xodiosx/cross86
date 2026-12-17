@@ -105,7 +105,7 @@ impl CacheNamespaces {
         key[48..52].copy_from_slice(&registers.scratch_gpr_mask().to_le_bytes());
         key[52..56].copy_from_slice(&registers.scratch_vector_mask().to_le_bytes());
         let engine_build = Digest::hash(build.as_bytes());
-        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v4");
+        let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v5");
         let config_profile = Digest::hash(&key);
         let required_host_features = ctx.host_features().bits();
         let translation_profile = cache_profile(config_profile, TranslationContext::BASELINE);
@@ -308,6 +308,17 @@ mod tests {
             different_options.translation_profile
         );
 
+        let software_checks = TranslationOptions {
+            simd_denormal_exceptions: true,
+            ..TranslationOptions::default()
+        };
+        let checked = backend(HostFeatures::REQUIRED, software_checks).cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(namespace.translation_profile, checked.translation_profile);
+
         let constrained = baseline.cache_namespace_for_build(
             "build-a",
             runtime::frontend::GuestMode::X86_64,
@@ -376,6 +387,37 @@ mod tests {
         assert_ne!(
             namespace.translation_profile,
             different_tsc.translation_profile
+        );
+
+        let apflg = backend(
+            HostFeatures::REQUIRED
+                | HostFeatures::FLAGM
+                | HostFeatures::FLAGM2
+                | HostFeatures::APPLE_APFLG,
+            TranslationOptions::default(),
+        )
+        .cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.required_host_features,
+            apflg.required_host_features
+        );
+
+        let no_apflg = backend(
+            HostFeatures::REQUIRED,
+            TranslationOptions::default().with_hardware_apflg_enabled(false),
+        )
+        .cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.translation_profile,
+            no_apflg.translation_profile
         );
     }
 }

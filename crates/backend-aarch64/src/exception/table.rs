@@ -46,6 +46,7 @@ const SCRATCH_POOL_COUNT: usize = 8;
 #[derive(Debug)]
 pub(crate) struct ExceptionTable {
     platform: CodeHeapPlatform,
+    hardware_apflg: bool,
     buckets: Box<[AtomicPtr<u8>]>,
     lazy_tso: LazyTsoPool,
     scratch_pool: [SpinMutex<TailScratch>; SCRATCH_POOL_COUNT],
@@ -53,11 +54,16 @@ pub(crate) struct ExceptionTable {
 }
 
 impl ExceptionTable {
-    pub(crate) fn new(platform: CodeHeapPlatform, in_place_unaligned_tso: bool) -> Self {
+    pub(crate) fn new(
+        platform: CodeHeapPlatform,
+        in_place_unaligned_tso: bool,
+        hardware_apflg: bool,
+    ) -> Self {
         let mut buckets = Vec::with_capacity(BUCKET_COUNT);
         buckets.resize_with(BUCKET_COUNT, || AtomicPtr::new(ptr::null_mut()));
         Self {
             platform,
+            hardware_apflg,
             buckets: buckets.into_boxed_slice(),
             lazy_tso: LazyTsoPool::new(in_place_unaligned_tso),
             scratch_pool: core::array::from_fn(|_| SpinMutex::new(TailScratch::default())),
@@ -294,10 +300,15 @@ impl ExceptionTable {
         let Some(entry) = self.lookup(host_pc) else {
             return Ok(None);
         };
-        runtime::helpers::atomic::release_atomic_lock(context);
         entry
             .block()
-            .recover(entry.fault, entry.statepoint, machine, context)
+            .recover(
+                entry.fault,
+                entry.statepoint,
+                machine,
+                context,
+                self.hardware_apflg,
+            )
             .map(Some)
     }
 
@@ -312,16 +323,13 @@ impl ExceptionTable {
         machine: &S,
         context: &mut GuestContext,
     ) -> Result<Option<crate::recovery::SignalSite>, RecoveryError> {
-        // Resume the short critical section before running guest signal code.
-        // A handler could otherwise re-enter the same lock on this thread.
-        if context.backend.active_atomic_lock != 0 {
-            return Ok(None);
-        }
         finish_interrupted_reads();
         let Some(block) = self.block(host_pc) else {
             return Ok(None);
         };
-        block.recovery.recover_signal(host_pc, machine, context)
+        block
+            .recovery
+            .recover_signal(host_pc, machine, context, self.hardware_apflg)
     }
 
     fn lookup(&self, host_pc: u64) -> Option<Lookup> {

@@ -66,6 +66,36 @@ pub struct GuestClone3Args {
     pub cgroup: u64,
 }
 
+impl GuestClone3Args {
+    pub(crate) const MIN_SIZE: u64 = core::mem::offset_of!(Self, set_tid) as u64;
+
+    pub(crate) fn validate(&self) -> Result<(), i32> {
+        let flags = LinuxCloneFlags::from_bits(self.flags).ok_or(abi::EINVAL)?;
+        if self.exit_signal > 64
+            || (self.exit_signal != 0
+                && flags.intersects(LinuxCloneFlags::THREAD | LinuxCloneFlags::PARENT))
+            || flags.contains(LinuxCloneFlags::DETACHED)
+            || flags.contains(LinuxCloneFlags::SIGHAND | LinuxCloneFlags::CLEAR_SIGHAND)
+            || (self.stack == 0) != (self.stack_size == 0)
+            || self.stack.checked_add(self.stack_size).is_none()
+            || (self.set_tid == 0) != (self.set_tid_size == 0)
+            || self.set_tid_size > 32
+        {
+            return Err(abi::EINVAL);
+        }
+        // The old clone syscall reserves the low byte for the signal, and
+        // does not accept clone3-only bits above the first word.
+        if flags.contains(LinuxCloneFlags::CLEAR_SIGHAND) {
+            // Let libc issue clone and reset dispositions in the child.
+            return Err(abi::ENOSYS);
+        }
+        if flags.intersects(LinuxCloneFlags::NEWTIME | LinuxCloneFlags::INTO_CGROUP) {
+            return Err(abi::EOPNOTSUPP);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LinuxCloneRequest {
     pub source: LinuxCloneSource,
@@ -109,22 +139,12 @@ impl LinuxCloneRequest {
 
     #[must_use]
     pub fn from_vfork(resume_rip: u64) -> Self {
+        let flags = LinuxCloneFlags::VM | LinuxCloneFlags::VFORK;
         Self {
             source: LinuxCloneSource::Vfork,
-            raw_flags: LinuxCloneFlags::VFORK.bits() | abi::SIGCHLD as u64,
-            flags: LinuxCloneFlags::VFORK,
-            exit_signal: abi::SIGCHLD as u32,
-            child_stack: 0,
-            stack_size: 0,
-            parent_tid: 0,
-            child_tid: 0,
-            tls: 0,
-            tls_mode: LinuxCloneTlsMode::FsBase,
-            pidfd: 0,
-            set_tid: 0,
-            set_tid_size: 0,
-            cgroup: 0,
-            resume_rip,
+            raw_flags: flags.bits() | abi::SIGCHLD as u64,
+            flags,
+            ..Self::from_fork(resume_rip)
         }
     }
 
@@ -197,11 +217,6 @@ impl LinuxCloneRequest {
     }
 
     #[must_use]
-    pub fn uses_shared_host_vm(self) -> bool {
-        self.shares_vm() && !self.is_vfork()
-    }
-
-    #[must_use]
     pub fn is_vfork(self) -> bool {
         self.flags.contains(LinuxCloneFlags::VFORK)
     }
@@ -255,15 +270,16 @@ impl LinuxCloneRequest {
 
     #[must_use]
     pub fn host_process_clone_flags(self) -> usize {
-        let host_raw = self.raw_flags & !LinuxCloneFlags::SETTLS.bits();
-        if self.is_vfork() {
-            // Guest vfork is synchronized by the loader's explicit pipe barrier.
-            // Forwarding CLONE_VFORK to the host would block inside clone(2)
-            // before the parent can install that barrier bookkeeping.
-            (host_raw as usize & (abi::CLONE_FS | abi::CLONE_FILES)) | self.exit_signal as usize
-        } else {
-            host_raw as usize
+        let flags = self.flags - LinuxCloneFlags::SETTLS;
+        flags.bits() as usize | self.exit_signal as usize
+    }
+
+    pub(crate) fn validate_sharing(self) -> Result<(), i32> {
+        let sighand = self.flags.contains(LinuxCloneFlags::SIGHAND);
+        if (self.is_thread() && !sighand) || (sighand && !self.shares_vm()) {
+            return Err(abi::EINVAL);
         }
+        Ok(())
     }
 
     pub fn apply_parent_result(self, parent_guest: &mut GuestContext, child_tid: u64) {
@@ -298,46 +314,67 @@ mod tests {
     }
 
     #[test]
-    fn host_process_clone_flags_never_forward_vfork() {
-        let request = LinuxCloneRequest::from_clone_syscall(
-            (LinuxCloneFlags::VFORK | LinuxCloneFlags::VM).bits() | abi::SIGCHLD as u64,
-            0,
-            0,
-            0,
-            0,
-            LinuxCloneTlsMode::FsBase,
-            0x401000,
+    fn clone3_encodes_exit_signal_in_the_host_clone_flags() {
+        let args = GuestClone3Args {
+            flags: LinuxCloneFlags::FS.bits(),
+            exit_signal: abi::SIGCHLD as u64,
+            ..Default::default()
+        };
+        let request = LinuxCloneRequest::from_clone3_args(args, LinuxCloneTlsMode::FsBase, 0);
+        assert_eq!(
+            request.host_process_clone_flags(),
+            abi::CLONE_FS | abi::SIGCHLD as usize
         );
-
-        let flags = request.host_process_clone_flags();
-
-        assert_eq!(flags & LinuxCloneFlags::VFORK.bits() as usize, 0);
-        assert_eq!(flags & LinuxCloneFlags::VM.bits() as usize, 0);
-        assert_eq!(flags & 0xff, abi::SIGCHLD as usize);
     }
 
     #[test]
-    fn vfork_does_not_use_shared_host_vm_path() {
-        let vfork = LinuxCloneRequest::from_clone_syscall(
-            (LinuxCloneFlags::VFORK | LinuxCloneFlags::VM).bits() | abi::SIGCHLD as u64,
-            0,
-            0,
-            0,
-            0,
-            LinuxCloneTlsMode::FsBase,
-            0x401000,
-        );
-        let clone_vm = LinuxCloneRequest::from_clone_syscall(
-            LinuxCloneFlags::VM.bits() | abi::SIGCHLD as u64,
-            0,
-            0,
-            0,
-            0,
-            LinuxCloneTlsMode::FsBase,
-            0x401000,
-        );
+    fn vfork_suspends_the_parent_and_shares_memory() {
+        let request = LinuxCloneRequest::from_vfork(0);
+        assert!(request.shares_vm());
+        assert!(request.is_vfork());
+        assert_eq!(request.host_process_clone_flags(), 0x4111);
+    }
 
-        assert!(!vfork.uses_shared_host_vm());
-        assert!(clone_vm.uses_shared_host_vm());
+    #[test]
+    fn clone_sharing_requires_vm_for_sighand_and_sighand_for_threads() {
+        for (flags, expected) in [
+            (0x10900, Ok(())),
+            (0x10d00, Ok(())),
+            (0x10100, Err(abi::EINVAL)),
+            (0x10800, Err(abi::EINVAL)),
+            (0x800, Err(abi::EINVAL)),
+        ] {
+            let request = LinuxCloneRequest::from_clone_syscall(
+                flags,
+                0,
+                0,
+                0,
+                0,
+                LinuxCloneTlsMode::FsBase,
+                0,
+            );
+            assert_eq!(request.validate_sharing(), expected);
+            assert_eq!(request.host_process_clone_flags(), flags as usize);
+        }
+    }
+
+    #[test]
+    fn clone3_rejects_flags_and_signals_that_cannot_be_encoded() {
+        for (flags, signal, errno) in [
+            (0, 65, abi::EINVAL),
+            (0, 1_u64 << 32, abi::EINVAL),
+            (0x10900, 17, abi::EINVAL),
+            (0x8000, 17, abi::EINVAL),
+            (17, 0, abi::EINVAL),
+            (LinuxCloneFlags::NEWTIME.bits(), 0, abi::EOPNOTSUPP),
+            (LinuxCloneFlags::CLEAR_SIGHAND.bits(), 0, abi::ENOSYS),
+        ] {
+            let args = GuestClone3Args {
+                flags,
+                exit_signal: signal,
+                ..Default::default()
+            };
+            assert_eq!(args.validate(), Err(errno));
+        }
     }
 }

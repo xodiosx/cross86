@@ -57,12 +57,58 @@ impl LowerCtx<'_, '_, '_> {
                 orr X(fpcr.index()), X(fpcr.index()), #0x6;
                 bfxil X(fpcr.index()), X(mxcsr.index()), #6, #1
             )?;
+        } else if self
+            .emitter
+            .config
+            .features
+            .contains(super::super::Aarch64Features::APPLE_AFPCR)
+        {
+            // Apple M1/M2 private AFPCR_EL0 (S3_6_c15_c2_5): bit 0 = DAZ (MXCSR[6]),
+            // bit 1 = FTZ (MXCSR[15]).
+            jit!(writer;
+                ubfx W(work.index()), W(mxcsr.index()), #6, #1;
+                lsr W(fpcr.index()), W(mxcsr.index()), #15;
+                bfi W(work.index()), W(fpcr.index()), #1, #1
+            )?;
+            writer.emit_word(aarch64_asm::enc::msr_apple_afpcr(work.index().into()))?;
+            jit!(writer;
+                mrs X(fpcr.index()), S3_3_C4_C4_0;
+                ubfx W(work.index()), W(mxcsr.index()), #13, #2;
+                rbit W(work.index()), W(work.index());
+                lsr W(work.index()), W(work.index()), #30;
+                bfi X(fpcr.index()), X(work.index()), #22, #2;
+                lsr W(work.index()), W(mxcsr.index()), #15;
+                bfi X(fpcr.index()), X(work.index()), #24, #1
+            )?;
         }
         jit!(writer;
             msr S3_3_C4_C4_0, X(fpcr.index());
             msr S3_3_C4_C4_1, XZR
         )?;
         Ok(())
+    }
+
+    pub(super) fn merge_fp_status(
+        &mut self,
+        mxcsr: ValueId,
+        result: ValueId,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let input = self.input(mxcsr, Width::W32)?;
+        let (dst, spill) = self.output(result)?;
+        let fpsr = self.scratch.take()?;
+        let flags = self.scratch.take()?;
+        jit!(self.writer(); mrs X(fpsr.index()), S3_3_C4_C4_1)?;
+        crate::emit_mxcsr(
+            self.writer(),
+            input.index(),
+            fpsr.index(),
+            flags.index(),
+            dst.index(),
+        )?;
+        self.finish(dst, spill)
     }
 
     pub(super) fn trap_if(&mut self, condition: ValueId) -> Result<(), CompileError> {

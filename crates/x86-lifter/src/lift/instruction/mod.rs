@@ -41,7 +41,6 @@ pub(super) fn lift(ctx: &mut LiftCtx<'_, '_>, class: InstClass) -> Result<(), Li
         InstClass::Umonitor => ctx.umonitor(),
         InstClass::Umwait => ctx.umwait(),
         InstClass::Tpause => ctx.tpause(),
-        InstClass::ReadShadowStackPointer => ctx.read_shadow_stack_pointer(),
         InstClass::DescriptorTableStore(semantic) => ctx.store_descriptor_table(semantic),
         InstClass::Lea => ctx.lea(),
         InstClass::Mov => ctx.mov(),

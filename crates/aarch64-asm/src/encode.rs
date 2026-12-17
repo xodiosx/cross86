@@ -943,6 +943,22 @@ pub fn axflag() -> u32 {
 }
 
 #[inline(always)]
+pub fn xaflag() -> u32 {
+    0xD500403F
+}
+
+#[inline(always)]
+pub fn fjcvtzs(wd: u32, dn: u32) -> u32 {
+    0x1E7E0000 | (r(dn) << 5) | r(wd)
+}
+
+#[inline(always)]
+pub fn msr_apple_afpcr(rt: u32) -> u32 {
+    // MSR S3_6_c15_c2_5, Xt (Apple M1/M2 private AFPCR_EL0)
+    0xD51EF2A0 | r(rt)
+}
+
+#[inline(always)]
 pub fn rmif(rn: u32, shift: u32, mask: u32) -> u32 {
     0xBA000400 | ((shift & 0x3F) << 15) | (r(rn) << 5) | (mask & 0xF)
 }
@@ -1827,6 +1843,21 @@ pub fn fcmge_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
 #[inline(always)]
 pub fn fcmgt_vec(q: u32, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     (q << 30) | (1 << 29) | 0x0EA0E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn fcmeq_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x5E20E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn fcmge_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7E20E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
+}
+
+#[inline(always)]
+pub fn fcmgt_scalar(sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7EA0E400 | ((sz & 1) << 22) | (r(rm) << 16) | (r(rn) << 5) | r(rd)
 }
 
 #[inline(always)]

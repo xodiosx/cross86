@@ -112,11 +112,22 @@ impl Default for FlagInfo {
 ///
 /// Each block summarizes the flags required on entry. A reverse scan computes
 /// the summary, and a predecessor worklist propagates changes through loops.
-pub(super) fn eliminate(
+#[cfg(test)]
+fn eliminate(
     superblock: &mut SuperBlock,
     pool: &BufferPool,
     forward: bool,
     precise_fault_flags: bool,
+) {
+    eliminate_with_apflg(superblock, pool, forward, precise_fault_flags, false);
+}
+
+pub(super) fn eliminate_with_apflg(
+    superblock: &mut SuperBlock,
+    pool: &BufferPool,
+    forward: bool,
+    precise_fault_flags: bool,
+    hardware_apflg: bool,
 ) {
     let block_count = superblock.blocks().count();
     let mut live_in = pool.take_flag_masks();
@@ -130,14 +141,15 @@ pub(super) fn eliminate(
         for index in (0..block_count).rev() {
             let block = BlockId::from_index(index)
                 .unwrap_or_else(|| unreachable!("block indices are representable"));
-            let required = live_out(superblock, block, &live_in);
-            live_in[index] = scan_block::<false>(
+            let required = live_out(superblock, block, &live_in, hardware_apflg);
+            live_in[index] = scan_block_with_apflg::<false>(
                 superblock,
                 block,
                 required,
                 &mut unused,
                 &mut has_parity,
                 precise_fault_flags,
+                hardware_apflg,
             );
         }
     } else {
@@ -151,14 +163,15 @@ pub(super) fn eliminate(
 
         while let Some(block) = worklist.pop() {
             queued[block.index()] = false;
-            let required = live_out(superblock, block, &live_in);
-            let required = scan_block::<true>(
+            let required = live_out(superblock, block, &live_in, hardware_apflg);
+            let required = scan_block_with_apflg::<true>(
                 superblock,
                 block,
                 required,
                 &mut dead,
                 &mut has_parity,
                 precise_fault_flags,
+                hardware_apflg,
             );
             if required == live_in[block.index()] {
                 continue;
@@ -186,18 +199,21 @@ pub(super) fn eliminate(
         use_native_multiply_recovery(superblock);
     }
     if superblock.has_hint(hints::BRANCH) {
-        fold_branches(superblock, &live_in);
+        fold_branches(superblock, &live_in, hardware_apflg);
     }
-    if has_parity {
+    if has_parity && !hardware_apflg {
         let (predecessor_offsets, predecessors) =
             predecessor_graph.get_or_insert_with(|| build_predecessors(superblock, pool));
         optimize_parity(superblock, predecessor_offsets, predecessors, pool);
     }
-    if superblock.has_hint(hints::BRANCH) && superblock.has_hint(hints::AUX_FLAG_STORE) {
+    if !hardware_apflg
+        && superblock.has_hint(hints::BRANCH)
+        && superblock.has_hint(hints::AUX_FLAG_STORE)
+    {
         sink_path_flag_stores(superblock, &live_in, precise_fault_flags);
     }
     if superblock.has_hint(hints::SIGNED_SHIFT_RIGHT) && superblock.has_hint(hints::ADD_SUB) {
-        fold_abs(superblock, &live_in, precise_fault_flags);
+        fold_abs(superblock, &live_in, precise_fault_flags, hardware_apflg);
     }
     if let Some(dead) = removed {
         pool.give_flags(dead);
@@ -251,14 +267,49 @@ fn build_predecessors(
     (predecessor_offsets, predecessors)
 }
 
+#[cfg(test)]
 fn scan_block<const REVISIT: bool>(
+    superblock: &mut SuperBlock,
+    block: BlockId,
+    required: FlagMask,
+    dead: &mut [bool],
+    has_parity: &mut bool,
+    precise_fault_flags: bool,
+) -> FlagMask {
+    scan_block_with_apflg::<REVISIT>(
+        superblock,
+        block,
+        required,
+        dead,
+        has_parity,
+        precise_fault_flags,
+        false,
+    )
+}
+
+fn scan_block_with_apflg<const REVISIT: bool>(
     superblock: &mut SuperBlock,
     block: BlockId,
     mut required: FlagMask,
     dead: &mut [bool],
     has_parity: &mut bool,
     precise_fault_flags: bool,
+    hardware_apflg: bool,
 ) -> FlagMask {
+    let flag_table = flag_info_table(hardware_apflg);
+    let live_nzcv = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
+    let test_z_forbidden = if hardware_apflg {
+        FlagMask::SF
+            .union(FlagMask::CF)
+            .union(FlagMask::PF)
+            .union(FlagMask::AF)
+    } else {
+        FlagMask::SF.union(FlagMask::CF)
+    };
     let Some(range) = superblock.block_instruction_range(block) else {
         return required;
     };
@@ -287,7 +338,7 @@ fn scan_block<const REVISIT: bool>(
             }
             continue;
         }
-        let info = FLAG_INFO[opcode as usize];
+        let info = flag_table[opcode as usize];
         if precise_fault_flags
             && info.may_fault()
             && let Some(flags) = superblock.instruction_recovery_flags(instruction)
@@ -312,10 +363,10 @@ fn scan_block<const REVISIT: bool>(
         let inst = InstId::from_index(index)
             .unwrap_or_else(|| unreachable!("instruction indices are representable"));
         let removable_value = if opcode == Opcode::SubNzcv {
-            rewrite_narrow_zero_compare(superblock, &range, index, inst, required);
+            rewrite_narrow_zero_compare(superblock, &range, index, inst, required, live_nzcv);
             widen_unsigned_compare(superblock, inst, required);
             instruction = superblock.instructions[inst];
-            FLAG_INFO[instruction.opcode() as usize].is_removable_value()
+            flag_table[instruction.opcode() as usize].is_removable_value()
         } else {
             info.is_removable_value()
         };
@@ -385,9 +436,7 @@ fn scan_block<const REVISIT: bool>(
         }
 
         if (current.opcode() == Opcode::TestNz
-            && required
-                .intersect(FlagMask::SF.union(FlagMask::CF))
-                .is_empty())
+            && required.intersect(test_z_forbidden).is_empty())
             || (REVISIT && current.opcode() == Opcode::TestZ)
         {
             rewrite_narrow_test(superblock, &range, index, inst, current);
@@ -399,15 +448,15 @@ fn scan_block<const REVISIT: bool>(
         if matches!(
             current.opcode(),
             Opcode::Icmp | Opcode::SelectCmp | Opcode::SelectTest
-        ) && required.intersect(NZCV).is_empty()
+        ) && required.intersect(live_nzcv).is_empty()
             && let Some(control) = crate::NzcvControl::decode(current.aux())
         {
             superblock.instructions[inst]
                 .replace_opcode(current.opcode(), control.discard_nzcv().encode());
         } else if current.opcode() == Opcode::UnsignedDivideWide {
-            optimize_unsigned_divide_wide(superblock, inst, current, required);
+            optimize_unsigned_divide_wide(superblock, inst, current, required, live_nzcv);
         } else if current.opcode().is_ext80_discardable_nzcv()
-            && required.intersect(NZCV).is_empty()
+            && required.intersect(live_nzcv).is_empty()
         {
             superblock.instructions[inst]
                 .replace_opcode(current.opcode(), current.aux() | crate::EXT80_DISCARD_NZCV_BIT);
@@ -461,9 +510,10 @@ fn optimize_unsigned_divide_wide(
     inst: InstId,
     current: crate::Instruction,
     required: FlagMask,
+    live_nzcv: FlagMask,
 ) {
     let mut aux = current.aux();
-    if required.intersect(NZCV).is_empty() {
+    if required.intersect(live_nzcv).is_empty() {
         aux |= 1;
     }
     if superblock
@@ -615,6 +665,7 @@ fn rewrite_narrow_zero_compare(
     index: usize,
     inst: InstId,
     required: FlagMask,
+    live_nzcv: FlagMask,
 ) {
     let Some(instruction) = superblock.instruction(inst).copied() else {
         return;
@@ -625,7 +676,7 @@ fn rewrite_narrow_zero_compare(
     let Some(size) = IntegerSize::decode(instruction.aux()) else {
         return;
     };
-    if size.bits() >= 32 || required.intersect(NZCV) != FlagMask::ZF {
+    if size.bits() >= 32 || required.intersect(live_nzcv) != FlagMask::ZF {
         return;
     }
     let Some([lhs, rhs]) = superblock
@@ -1225,7 +1276,12 @@ fn optimize_parity(
 }
 
 #[inline(never)]
-fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
+fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask], hardware_apflg: bool) {
+    let live_nzcv = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
     for index in 0..superblock.blocks().count() {
         let block = BlockId::from_index(index)
             .unwrap_or_else(|| unreachable!("block indices are representable"));
@@ -1241,7 +1297,7 @@ fn fold_branches(superblock: &mut SuperBlock, live_in: &[FlagMask]) {
             continue;
         };
         let flags_out = target_flags(taken, live_in).union(target_flags(skipped, live_in));
-        if !flags_out.intersect(NZCV).is_empty() {
+        if !flags_out.intersect(live_nzcv).is_empty() {
             continue;
         }
 
@@ -1401,7 +1457,17 @@ const fn fp_condition(condition: NzcvCondition) -> Option<NzcvCondition> {
     }
 }
 
-fn live_out(superblock: &SuperBlock, block: BlockId, live_in: &[FlagMask]) -> FlagMask {
+fn live_out(
+    superblock: &SuperBlock,
+    block: BlockId,
+    live_in: &[FlagMask],
+    hardware_apflg: bool,
+) -> FlagMask {
+    let live_nzcv = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
     let Some(terminator) = superblock.block(block).and_then(|block| block.terminator()) else {
         return FlagMask::ARITHMETIC;
     };
@@ -1424,7 +1490,7 @@ fn live_out(superblock: &SuperBlock, block: BlockId, live_in: &[FlagMask]) -> Fl
             crate::BranchCondition::Compare { .. } => {
                 let flags = target_flags(taken, live_in).union(target_flags(skipped, live_in));
                 if condition.clobbers_nzcv(superblock) {
-                    flags.without(NZCV)
+                    flags.without(live_nzcv)
                 } else {
                     flags
                 }
@@ -2708,31 +2774,47 @@ mod tests {
     }
 }
 
-const FLAG_INFO: [FlagInfo; Opcode::COUNT] = {
+const FLAG_INFO: [FlagInfo; Opcode::COUNT] = build_flag_info(false);
+const FLAG_INFO_APFLG: [FlagInfo; Opcode::COUNT] = build_flag_info(true);
+
+const fn flag_info_table(hardware_apflg: bool) -> &'static [FlagInfo; Opcode::COUNT] {
+    if hardware_apflg {
+        &FLAG_INFO_APFLG
+    } else {
+        &FLAG_INFO
+    }
+}
+
+const fn build_flag_info(hardware_apflg: bool) -> [FlagInfo; Opcode::COUNT] {
     let mut table = [FlagInfo::EMPTY; Opcode::COUNT];
     let mut index = 0;
     while index < Opcode::COUNT {
         let opcode = Opcode::ALL[index];
-        table[opcode as usize] = classify_const(opcode).with_opcode_props(opcode);
+        table[opcode as usize] = classify_const(opcode, hardware_apflg).with_opcode_props(opcode);
         index += 1;
     }
     table
-};
+}
 
-const fn classify_const(opcode: Opcode) -> FlagInfo {
+const fn classify_const(opcode: Opcode, hardware_apflg: bool) -> FlagInfo {
+    let nzcv_write = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
     match opcode {
-        Opcode::AddWithFlags => FlagInfo::replace(NZCV, Opcode::Add),
-        Opcode::SubWithFlags => FlagInfo::replace(NZCV, Opcode::Sub),
-        Opcode::AndWithFlags => FlagInfo::replace(NZCV, Opcode::And),
+        Opcode::AddWithFlags => FlagInfo::replace(nzcv_write, Opcode::Add),
+        Opcode::SubWithFlags => FlagInfo::replace(nzcv_write, Opcode::Sub),
+        Opcode::AndWithFlags => FlagInfo::replace(nzcv_write, Opcode::And),
         Opcode::AdcWithFlags => FlagInfo {
             read: FlagMask::CF,
-            write: NZCV,
+            write: nzcv_write,
             replacement: Some(Opcode::Adc),
             flags: 0,
         },
         Opcode::SbbWithFlags => FlagInfo {
             read: FlagMask::CF,
-            write: NZCV,
+            write: nzcv_write,
             replacement: Some(Opcode::Sbb),
             flags: 0,
         },
@@ -2741,16 +2823,16 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         | Opcode::TestNz
         | Opcode::TestZ
         | Opcode::FpCompare
-        | Opcode::StoreNzcv => FlagInfo::write(NZCV),
+        | Opcode::StoreNzcv => FlagInfo::write(nzcv_write),
         Opcode::AdcNzcv | Opcode::SbbNzcv => FlagInfo {
             read: FlagMask::CF,
-            write: NZCV,
+            write: nzcv_write,
             replacement: None,
             flags: FLAG_REMOVABLE,
         },
         Opcode::NarrowAdcNzcv | Opcode::NarrowSbbNzcv => FlagInfo {
             read: FlagMask::CF,
-            write: NZCV,
+            write: nzcv_write,
             replacement: None,
             flags: FLAG_REMOVABLE,
         },
@@ -2762,16 +2844,24 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
         },
         Opcode::Adc | Opcode::Sbb => FlagInfo::read(FlagMask::CF),
         Opcode::ShiftFlags => FlagInfo {
-            read: FlagMask::CF
-                .union(FlagMask::ZF)
-                .union(FlagMask::SF)
-                .union(FlagMask::OF)
-                .union(FlagMask::PF),
-            write: FlagMask::CF
-                .union(FlagMask::ZF)
-                .union(FlagMask::SF)
-                .union(FlagMask::OF)
-                .union(FlagMask::PF),
+            read: if hardware_apflg {
+                FlagMask::ARITHMETIC
+            } else {
+                FlagMask::CF
+                    .union(FlagMask::ZF)
+                    .union(FlagMask::SF)
+                    .union(FlagMask::OF)
+                    .union(FlagMask::PF)
+            },
+            write: if hardware_apflg {
+                FlagMask::ARITHMETIC
+            } else {
+                FlagMask::CF
+                    .union(FlagMask::ZF)
+                    .union(FlagMask::SF)
+                    .union(FlagMask::OF)
+                    .union(FlagMask::PF)
+            },
             replacement: None,
             flags: FLAG_REMOVABLE,
         },
@@ -2781,7 +2871,7 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
             replacement: None,
             flags: FLAG_REMOVABLE,
         },
-        Opcode::LoadNzcv => FlagInfo::read(NZCV),
+        Opcode::LoadNzcv => FlagInfo::read(nzcv_write),
         Opcode::LoadPf => FlagInfo::read(FlagMask::PF),
         Opcode::LoadAf => FlagInfo::read(FlagMask::AF),
         Opcode::StorePf => FlagInfo::write(FlagMask::PF),
@@ -2793,11 +2883,20 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
             flags: FLAG_REMOVABLE,
         },
         Opcode::SetSmallNzv => {
-            FlagInfo::write(FlagMask::SF.union(FlagMask::ZF).union(FlagMask::OF))
+            if hardware_apflg {
+                FlagInfo::write(
+                    FlagMask::SF
+                        .union(FlagMask::ZF)
+                        .union(FlagMask::OF)
+                        .union(FlagMask::PF),
+                )
+            } else {
+                FlagInfo::write(FlagMask::SF.union(FlagMask::ZF).union(FlagMask::OF))
+            }
         }
         Opcode::AxFlag => FlagInfo {
             read: FlagMask::CF.union(FlagMask::ZF).union(FlagMask::OF),
-            write: NZCV,
+            write: nzcv_write,
             replacement: None,
             flags: FLAG_REMOVABLE,
         },
@@ -2819,7 +2918,18 @@ const fn classify_const(opcode: Opcode) -> FlagInfo {
     }
 }
 
-fn fold_abs(superblock: &mut SuperBlock, live_in: &[FlagMask], precise_fault_flags: bool) {
+fn fold_abs(
+    superblock: &mut SuperBlock,
+    live_in: &[FlagMask],
+    precise_fault_flags: bool,
+    hardware_apflg: bool,
+) {
+    let flag_table = flag_info_table(hardware_apflg);
+    let live_nzcv = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
     let block_count = superblock.blocks().count();
     for block_index in 0..block_count {
         let Some(block) = BlockId::from_index(block_index) else {
@@ -2831,14 +2941,14 @@ fn fold_abs(superblock: &mut SuperBlock, live_in: &[FlagMask], precise_fault_fla
         if range.end > superblock.instructions.len() {
             continue;
         }
-        let mut required = live_out(superblock, block, live_in);
+        let mut required = live_out(superblock, block, live_in, hardware_apflg);
         for index in range.clone().rev() {
             let instruction = superblock.instructions.as_slice()[index];
             let opcode = instruction.opcode();
             if opcode == Opcode::Nop {
                 continue;
             }
-            let info = FLAG_INFO[opcode as usize];
+            let info = flag_table[opcode as usize];
             if precise_fault_flags
                 && info.may_fault()
                 && let Some(flags) = superblock.instruction_recovery_flags(instruction)
@@ -2846,16 +2956,16 @@ fn fold_abs(superblock: &mut SuperBlock, live_in: &[FlagMask], precise_fault_fla
                 required = required.union(flags.native_mask());
             }
             if matches!(opcode, Opcode::Sub | Opcode::Xor)
-                && required.intersect(NZCV).is_empty()
+                && required.intersect(live_nzcv).is_empty()
             {
-                try_fold_abs_at(superblock, &range, index);
+                try_fold_abs_at(superblock, &range, index, hardware_apflg);
             }
             let current = superblock.instructions.as_slice()[index];
             let current_op = current.opcode();
             if current_op == Opcode::Nop {
                 continue;
             }
-            let effects = classify(current_op, current.aux());
+            let effects = classify_for(current_op, current.aux(), hardware_apflg);
             let definite_write = if current_op == Opcode::WriteRflags {
                 let Some(inst) = InstId::from_index(index) else {
                     continue;
@@ -2869,7 +2979,17 @@ fn fold_abs(superblock: &mut SuperBlock, live_in: &[FlagMask], precise_fault_fla
     }
 }
 
-fn try_fold_abs_at(superblock: &mut SuperBlock, range: &core::ops::Range<usize>, index: usize) {
+fn try_fold_abs_at(
+    superblock: &mut SuperBlock,
+    range: &core::ops::Range<usize>,
+    index: usize,
+    hardware_apflg: bool,
+) {
+    let live_nzcv = if hardware_apflg {
+        FlagMask::ARITHMETIC
+    } else {
+        NZCV
+    };
     let Some(inst) = InstId::from_index(index) else {
         return;
     };
@@ -2920,9 +3040,9 @@ fn try_fold_abs_at(superblock: &mut SuperBlock, range: &core::ops::Range<usize>,
             if mid_op == Opcode::Nop {
                 return true;
             }
-            let mid_info = classify(mid_op, mid.aux());
-            mid_info.read.intersect(NZCV).is_empty()
-                && mid_info.write.intersect(NZCV).is_empty()
+            let mid_info = classify_for(mid_op, mid.aux(), hardware_apflg);
+            mid_info.read.intersect(live_nzcv).is_empty()
+                && mid_info.write.intersect(live_nzcv).is_empty()
                 && !mid_info.may_fault()
                 && !mid_op.is_ext80_discardable_nzcv()
                 && !mid_op
@@ -3028,7 +3148,11 @@ fn match_abs_pair(
 
 #[inline]
 fn classify(opcode: Opcode, aux: u64) -> FlagInfo {
-    classify_info(FLAG_INFO[opcode as usize], opcode, aux)
+    classify_for(opcode, aux, false)
+}
+
+fn classify_for(opcode: Opcode, aux: u64, hardware_apflg: bool) -> FlagInfo {
+    classify_info(flag_info_table(hardware_apflg)[opcode as usize], opcode, aux)
 }
 
 #[inline]

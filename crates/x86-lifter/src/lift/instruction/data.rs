@@ -77,14 +77,6 @@ impl LiftCtx<'_, '_> {
         self.write_rflags(zero, always, FlagMask::ARITHMETIC)
     }
 
-    pub(super) fn read_shadow_stack_pointer(&mut self) -> Result<(), LiftError> {
-        self.require_operands(1)?;
-        let destination = self.register_view(0)?;
-        let zero = self.block.immediate(self.source, destination.ty(), 0)?;
-        self.state
-            .write_gpr(self.block, self.source, destination, zero)
-    }
-
     pub(super) fn store_descriptor_table(
         &mut self,
         semantic: DescriptorTableSem,

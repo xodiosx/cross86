@@ -387,10 +387,11 @@ fn direct_flag_binary(
         Operand::Immediate(_) => None,
     };
     let sources = [Some(lhs), rhs_register];
-    if sources
-        .into_iter()
-        .flatten()
-        .any(|source| source == flags.pf() || source == flags.af())
+    if !emitter.config.features.has_apple_apflg()
+        && sources
+            .into_iter()
+            .flatten()
+            .any(|source| source == flags.pf() || source == flags.af())
     {
         return None;
     }

@@ -38,8 +38,12 @@ pub(super) fn classify(
         Code::Daa => return Some(LegacyAdjust(LegacyAdjustSem::Daa)),
         Code::Das => return Some(LegacyAdjust(LegacyAdjustSem::Das)),
         Code::Salc => return Some(LegacyAdjust(LegacyAdjustSem::Salc)),
-        Code::Rdsspd_r32 | Code::Rdsspq_r64 => return Some(ReadShadowStackPointer),
-        Code::Rstorssp_m64 | Code::Saveprevssp | Code::Incsspd_r32 | Code::Incsspq_r64 => {
+        Code::Rdsspd_r32
+        | Code::Rdsspq_r64
+        | Code::Rstorssp_m64
+        | Code::Saveprevssp
+        | Code::Incsspd_r32
+        | Code::Incsspq_r64 => {
             return Some(Nop);
         }
         Code::Wrssd_m32_r32 | Code::Wrssq_m64_r64 => return Some(Mov),
